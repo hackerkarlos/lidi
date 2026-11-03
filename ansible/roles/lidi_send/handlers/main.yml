@@ -4,3 +4,9 @@
     name: lidi-send.service
     state: restarted
     daemon_reload: true
+
+- name: Reload and restart lidi-static-neigh
+  ansible.builtin.systemd:
+    name: lidi-static-neigh.service
+    state: restarted
+    daemon_reload: true

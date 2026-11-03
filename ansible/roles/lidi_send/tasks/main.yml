@@ -1,5 +1,6 @@
 ---
 - name: Validate sender data source is configured
+  tags: [validate]
   ansible.builtin.assert:
     that:
       - (lidi_send_from_tcp | length > 0) or (lidi_send_from_unix | length > 0)
@@ -7,6 +8,84 @@
     fail_msg: >-
       diode-send requires lidi_send_to and at least one of
       lidi_send_from_tcp or lidi_send_from_unix.
+
+- name: Validate static ARP settings
+  tags: [validate]
+  when: lidi_send_static_arp | bool
+  block:
+    - name: Check lidi_send_to is <ip>:<port> or [<ipv6>]:<port>
+      ansible.builtin.assert:
+        that:
+          - >-
+            (lidi_send_to | string is match('^\\[[0-9A-Fa-f:.]+\\]:[0-9]+$'))
+            or (lidi_send_to | string is match('^[0-9]{1,3}(\\.[0-9]{1,3}){3}:[0-9]+$'))
+        fail_msg: >-
+          lidi_send_static_arp needs lidi_send_to as a literal IP address,
+          "<ipv4>:<port>" or "[<ipv6>]:<port>" (got "{{ lidi_send_to }}"),
+          because the receiver's MAC is pinned to that IP.
+
+    - name: Check lidi_receive_mac is a valid unicast MAC
+      ansible.builtin.assert:
+        that:
+          - lidi_receive_mac | string is match('^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$')
+          - lidi_receive_mac | string is match('^[0-9A-Fa-f][02468ACEace]:')
+          - (lidi_receive_mac | string | lower) != '00:00:00:00:00:00'
+        fail_msg: >-
+          lidi_receive_mac must be the receiver's (HIGH) fiber NIC MAC as six
+          colon-separated hex pairs, unicast and not all zero, for example
+          "aa:bb:cc:dd:ee:ff" (got "{{ lidi_receive_mac }}"). Quote it in YAML.
+          Read it once at the HIGH console with: ip link show <fiber-interface>
+          (the value after "link/ether"). Set lidi_send_static_arp: false only
+          on a two-way test link.
+
+    - name: Check lidi_send_interface is set
+      ansible.builtin.assert:
+        that:
+          - lidi_send_interface | string is match('^[A-Za-z0-9_.-]{1,15}$')
+        fail_msg: >-
+          lidi_send_interface must be the name of this host's (LOW) fiber
+          interface, for example "ens1f0" (got "{{ lidi_send_interface }}").
+          List interfaces with: ip -br link
+
+- name: Install static neighbour unit for the receiver
+  ansible.builtin.template:
+    src: lidi-static-neigh.service.j2
+    dest: /etc/systemd/system/lidi-static-neigh.service
+    owner: root
+    group: root
+    mode: "0644"
+  when: lidi_send_static_arp | bool
+  notify: Reload and restart lidi-static-neigh
+
+- name: Enable lidi-static-neigh
+  ansible.builtin.systemd:
+    name: lidi-static-neigh.service
+    enabled: true
+    daemon_reload: true
+    state: started
+  when: lidi_send_static_arp | bool
+
+- name: Look for a static neighbour unit from an earlier run
+  ansible.builtin.stat:
+    path: /etc/systemd/system/lidi-static-neigh.service
+  register: lidi_send_static_neigh_unit
+  when: not (lidi_send_static_arp | bool)
+
+- name: Stop and disable static neighbour unit (static ARP turned off)
+  ansible.builtin.systemd:
+    name: lidi-static-neigh.service
+    enabled: false
+    state: stopped
+  when:
+    - not (lidi_send_static_arp | bool)
+    - lidi_send_static_neigh_unit.stat.exists
+
+- name: Remove static neighbour unit (static ARP turned off)
+  ansible.builtin.file:
+    path: /etc/systemd/system/lidi-static-neigh.service
+    state: absent
+  when: not (lidi_send_static_arp | bool)
+  notify: Reload and restart lidi-send
 
 - name: Install diode-send systemd unit
   ansible.builtin.template:
