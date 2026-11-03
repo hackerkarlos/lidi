@@ -1,0 +1,16 @@
+Third-party code in this repository
+===================================
+
+vendor/fasthash-sys 0.3.2
+  License:  Apache-2.0 (vendor/fasthash-sys/LICENSE)
+  Upstream: https://github.com/flier/rust-fasthash
+  Modified for lidi (branch arm64-build); see vendor/fasthash-sys/VENDORED.md.
+
+Code bundled inside vendor/fasthash-sys:
+  smhasher       MIT
+  t1ha           zlib
+  SpookyHash     public domain
+  lookup3        public domain
+  MurmurHash     public domain
+  xxHash         BSD-2-Clause
+  highwayhash    Apache-2.0 (tests only)

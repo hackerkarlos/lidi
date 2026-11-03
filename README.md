@@ -39,3 +39,7 @@ The *developer* documentation can be built and opened by running:
 ```
 $ cargo doc --document-private-items --no-deps --lib --open
 ```
+
+## Third-party code
+
+Vendored third-party code and its licenses are listed in [NOTICE](NOTICE).
