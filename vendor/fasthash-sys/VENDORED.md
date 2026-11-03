@@ -1,6 +1,8 @@
 # Vendored fasthash-sys
 
 - Upstream: crates.io `fasthash-sys` **0.3.2** (unmodified C/C++ sources, `Cargo.toml`, `src/macos/`).
+- Licence: Apache-2.0 (`Cargo.toml`). `LICENSE` is the upstream text from
+  github.com/flier/rust-fasthash (the crates.io package omits it); upstream has no NOTICE file.
 - Why: `fasthash` 0.4.0 depends on `fasthash-sys` with default features
   (`sse42`, `aes`, `avx`, `avx2`) and offers no way to turn them off, so
   `-msse4.2 -maes -mavx -mavx2` reached clang on arm64 and the build failed.
