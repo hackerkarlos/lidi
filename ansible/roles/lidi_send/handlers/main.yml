@@ -1,12 +1,21 @@
 ---
+# Order matters: handlers run in the order they are defined here. The neigh
+# unit must be restarted first so the new entry is in place before lidi-send's
+# ExecStartPre checks for it.
+- name: Reload and restart lidi-static-neigh
+  ansible.builtin.systemd:
+    name: lidi-static-neigh.service
+    state: restarted
+    daemon_reload: true
+
 - name: Reload and restart lidi-send
   ansible.builtin.systemd:
     name: lidi-send.service
     state: restarted
     daemon_reload: true
 
-- name: Reload and restart lidi-static-neigh
+- name: Reload and restart lidi-static-neigh-refresh timer
   ansible.builtin.systemd:
-    name: lidi-static-neigh.service
+    name: lidi-static-neigh-refresh.timer
     state: restarted
     daemon_reload: true

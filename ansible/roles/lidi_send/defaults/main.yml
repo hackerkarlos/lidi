@@ -22,7 +22,7 @@ lidi_send_flush: false           # --flush
 
 # MAC of the receiver's (HIGH) fiber NIC, e.g. "aa:bb:cc:dd:ee:ff". Read it
 # once at the HIGH console with `ip link show <if>`. Quote it in YAML.
-lidi_receive_mac: ""
+lidi_receive_mac: ""  # noqa: var-naming[no-role-prefix]
 # Name of THIS host's (LOW) fiber interface, e.g. "ens1f0".
 lidi_send_interface: ""
 # On by default. Set false only for a two-way test link where normal ARP works.
