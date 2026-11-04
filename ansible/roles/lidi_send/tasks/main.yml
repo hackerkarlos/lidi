@@ -1,5 +1,6 @@
 ---
 - name: Validate sender data source is configured
+  tags: [validate]
   ansible.builtin.assert:
     that:
       - (lidi_send_from_tcp | length > 0) or (lidi_send_from_unix | length > 0)
@@ -7,6 +8,119 @@
     fail_msg: >-
       diode-send requires lidi_send_to and at least one of
       lidi_send_from_tcp or lidi_send_from_unix.
+
+- name: Validate static ARP settings
+  tags: [validate]
+  when: lidi_send_static_arp | bool
+  block:
+    - name: Check lidi_send_to is <ip>:<port> or [<ipv6>]:<port>
+      ansible.builtin.assert:
+        that:
+          - >-
+            (lidi_send_to | string is match('^\\[[0-9A-Fa-f:.]+\\]:[0-9]{1,5}\\Z'))
+            or (lidi_send_to | string is match('^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])[.]){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9]):[0-9]{1,5}\\Z'))
+        fail_msg: >-
+          lidi_send_static_arp needs lidi_send_to as a literal IP address,
+          "<ipv4>:<port>" or "[<ipv6>]:<port>" (got "{{ lidi_send_to }}"),
+          because the receiver's MAC is pinned to that IP.
+
+    - name: Check lidi_receive_mac is a valid unicast MAC
+      ansible.builtin.assert:
+        that:
+          - lidi_receive_mac | string is match('^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}\\Z')
+          - lidi_receive_mac | string is match('^[0-9A-Fa-f][02468ACEace]:')
+          - (lidi_receive_mac | string | lower) != '00:00:00:00:00:00'
+        fail_msg: >-
+          lidi_receive_mac must be the receiver's (HIGH) fiber NIC MAC as six
+          colon-separated hex pairs, unicast and not all zero, for example
+          "aa:bb:cc:dd:ee:ff" (got "{{ lidi_receive_mac }}"). Quote it in YAML.
+          Read it once at the HIGH console with: ip link show <fiber-interface>
+          (the value after "link/ether"). Set lidi_send_static_arp: false only
+          on a two-way test link.
+
+    - name: Check lidi_send_interface is set
+      ansible.builtin.assert:
+        that:
+          - lidi_send_interface | string is match('^[A-Za-z0-9_.-]{1,15}\\Z')
+        fail_msg: >-
+          lidi_send_interface must be the name of this host's (LOW) fiber
+          interface, for example "ens1f0" (got "{{ lidi_send_interface }}").
+          List interfaces with: ip -br link
+
+- name: Look for neighbour units from an earlier run
+  ansible.builtin.stat:
+    path: "/etc/systemd/system/{{ item }}"
+  loop: "{{ lidi_send_neigh_units }}"
+  register: lidi_send_neigh_unit_stat
+
+- name: Detect pending changes to the neighbour unit
+  ansible.builtin.template:
+    src: lidi-static-neigh.service.j2
+    dest: /etc/systemd/system/lidi-static-neigh.service
+    owner: root
+    group: root
+    mode: "0644"
+  check_mode: true
+  register: lidi_send_neigh_unit_check
+  when:
+    - lidi_send_static_arp | bool
+    - lidi_send_neigh_unit_stat.results[0].stat.exists
+
+# ExecStop deletes the entry using the unit as currently loaded, so stop the
+# old unit (and the timer that would re-add the old entry) before the template
+# changes the IP or interface. They are started again below.
+- name: Stop the old neighbour unit before it changes
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: stopped
+  loop:
+    - lidi-static-neigh-refresh.timer
+    - lidi-static-neigh.service
+  when:
+    - lidi_send_static_arp | bool
+    - lidi_send_neigh_unit_stat.results[0].stat.exists
+    - lidi_send_neigh_unit_check is changed
+
+- name: Install static neighbour unit for the receiver
+  ansible.builtin.template:
+    src: lidi-static-neigh.service.j2
+    dest: /etc/systemd/system/lidi-static-neigh.service
+    owner: root
+    group: root
+    mode: "0644"
+  when: lidi_send_static_arp | bool
+  notify: Reload and restart lidi-static-neigh
+
+- name: Install neighbour refresh service and timer
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - lidi-static-neigh-refresh.service
+    - lidi-static-neigh-refresh.timer
+  when: lidi_send_static_arp | bool
+  notify: Reload and restart lidi-static-neigh-refresh timer
+
+- name: Stop and disable neighbour units (static ARP turned off)
+  ansible.builtin.systemd:
+    name: "{{ item.item }}"
+    enabled: false
+    state: stopped
+  loop: "{{ lidi_send_neigh_unit_stat.results | reverse | list }}"
+  when:
+    - not (lidi_send_static_arp | bool)
+    - item.stat.exists
+
+- name: Remove neighbour units (static ARP turned off)
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ item }}"
+    state: absent
+  loop: "{{ lidi_send_neigh_units }}"
+  when: not (lidi_send_static_arp | bool)
+  notify: Reload and restart lidi-send
 
 - name: Install diode-send systemd unit
   ansible.builtin.template:
@@ -17,9 +131,52 @@
     mode: "0644"
   notify: Reload and restart lidi-send
 
+# Both unit files are on disk now; run the restarts (neigh first) before
+# enabling anything.
+- name: Apply pending restarts
+  ansible.builtin.meta: flush_handlers
+
+- name: Enable neighbour unit and refresh timer
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+    daemon_reload: true
+    state: started
+  loop:
+    - lidi-static-neigh.service
+    - lidi-static-neigh-refresh.timer
+  when: lidi_send_static_arp | bool
+
 - name: Enable lidi-send
   ansible.builtin.systemd:
     name: lidi-send.service
     enabled: true
     daemon_reload: true
     state: started
+
+- name: Read the neighbour entry for the receiver
+  ansible.builtin.command:
+    argv:
+      - ip
+      - "{{ lidi_send_neigh_family }}"
+      - neigh
+      - show
+      - "{{ lidi_send_neigh_ip }}"
+      - dev
+      - "{{ lidi_send_interface }}"
+  register: lidi_send_neigh_state
+  changed_when: false
+  failed_when: false
+  when: lidi_send_static_arp | bool
+
+# The kernel drops permanent entries when the interface goes down. The timer
+# restores them within a minute; this makes a playbook re-run do it at once.
+- name: Restore the neighbour entry when it is missing
+  ansible.builtin.systemd:
+    name: lidi-static-neigh.service
+    state: restarted
+  when:
+    - lidi_send_static_arp | bool
+    - >-
+      lidi_send_neigh_state.stdout
+      is not search('lladdr ' ~ lidi_send_neigh_mac ~ ' .*PERMANENT')

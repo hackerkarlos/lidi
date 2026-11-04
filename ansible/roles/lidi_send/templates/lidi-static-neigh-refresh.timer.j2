@@ -1,0 +1,12 @@
+{{ ansible_managed | comment }}
+[Unit]
+Description=lidi: re-assert the static neighbour entry every minute
+Documentation=https://anssi-fr.github.io/lidi/
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=60s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

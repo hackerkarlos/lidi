@@ -4,11 +4,21 @@ Description=lidi data diode (sender)
 Documentation=https://anssi-fr.github.io/lidi/
 After=network-online.target
 Wants=network-online.target
+{% if lidi_send_static_arp | bool %}
+# One-way link: the receiver's MAC must be pinned before we send anything.
+Requires=lidi-static-neigh.service
+After=lidi-static-neigh.service
+{% endif %}
 
 [Service]
 Type=simple
 User={{ lidi_user }}
 Group={{ lidi_group }}
+{% if lidi_send_static_arp | bool %}
+# Refuse to start unless the permanent neighbour entry is really in place
+# ("+" = run as root, outside the User= and hardening below).
+ExecStartPre=+/bin/sh -c 'ip {{ lidi_send_neigh_family }} neigh show {{ lidi_send_neigh_ip }} dev {{ lidi_send_interface }} | grep -qi "lladdr {{ lidi_send_neigh_mac }} .*PERMANENT" || { echo "lidi-send: no PERMANENT neighbour entry {{ lidi_send_neigh_ip }} -> {{ lidi_send_neigh_mac }} on {{ lidi_send_interface }}; start lidi-static-neigh.service or check lidi_receive_mac" >&2; exit 1; }'
+{% endif %}
 ExecStart={{ lidi_install_prefix }}/diode-send \
 {% if lidi_send_from_tcp | length > 0 %}
     --from-tcp {{ lidi_send_from_tcp }} \

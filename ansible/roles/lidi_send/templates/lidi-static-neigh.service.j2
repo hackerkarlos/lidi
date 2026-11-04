@@ -1,0 +1,20 @@
+{{ ansible_managed | comment }}
+[Unit]
+Description=lidi static neighbour entry for the receiver ({{ lidi_send_neigh_ip }} -> {{ lidi_send_neigh_mac }} on {{ lidi_send_interface }})
+Documentation=https://anssi-fr.github.io/lidi/
+# The one-way fiber link has no return path, so ARP/NDP can never resolve the
+# receiver. Pin its MAC before lidi-send starts. Independent of any network
+# manager: it only needs the interface to exist.
+Requires={{ lidi_send_neigh_device_unit }}
+After=network-pre.target {{ lidi_send_neigh_device_unit }}
+Before=lidi-send.service network.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# "replace" is idempotent: it adds the entry or overwrites an existing one.
+ExecStart=/usr/bin/env ip {{ lidi_send_neigh_family }} neigh replace {{ lidi_send_neigh_ip }} lladdr {{ lidi_send_neigh_mac }} dev {{ lidi_send_interface }} nud permanent
+ExecStop=-/usr/bin/env ip {{ lidi_send_neigh_family }} neigh del {{ lidi_send_neigh_ip }} dev {{ lidi_send_interface }}
+
+[Install]
+WantedBy=multi-user.target

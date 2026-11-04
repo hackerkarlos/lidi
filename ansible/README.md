@@ -121,6 +121,9 @@ land. Misalignment is the most common deploy bug.
 | `lidi_send_heartbeat`          | no       | `--heartbeat`       |
 | `lidi_send_hash`               | no       | `--hash`            |
 | `lidi_send_flush`              | no       | `--flush`           |
+| `lidi_receive_mac`             | yes (static ARP) | neighbour entry, see below |
+| `lidi_send_interface`          | yes (static ARP) | neighbour entry, see below |
+| `lidi_send_static_arp`         | no (default `true`) | neighbour entry on/off |
 
 ### Receiver (`roles/lidi_receive/defaults/main.yml`)
 
@@ -220,6 +223,76 @@ Open these manually in your firewall manager of choice:
 In a real diode deployment the UDP path is physically unidirectional —
 return traffic is dropped at L1, so heartbeats from the receiver back to
 the sender are impossible by design.
+
+## One-way link: static ARP
+
+**Why.** On a real diode the sender (LOW) can only transmit; nothing ever
+comes back. To send a UDP packet the LOW kernel must know the receiver's
+(HIGH) MAC address, and it normally learns it by ARP (IPv6: NDP). An ARP
+reply can never arrive, so without help LOW cannot send at all. The role
+therefore pins a **permanent neighbour entry** `HIGH-IP -> HIGH-MAC` on LOW's
+fiber interface before `lidi-send` starts and re-applies it at every boot and
+every minute (see "Link down/up" below). HIGH needs
+nothing: it receives frames addressed to its own MAC. Ansible does not touch
+HIGH.
+
+**Read HIGH's MAC once**, at the HIGH console:
+
+```sh
+ip link show <fiber-interface>     # the value after "link/ether"
+```
+
+**Variables** (set on the `lidi_send` host, see `inventory.example.yml`):
+
+| Variable               | Meaning |
+|------------------------|---------|
+| `lidi_receive_mac`     | HIGH's fiber NIC MAC, e.g. `"aa:bb:cc:dd:ee:ff"`. Quote it in YAML. Must be a unicast, non-zero MAC; the play fails otherwise. |
+| `lidi_send_interface`  | LOW's fiber interface name, e.g. `ens1f0` (`ip -br link`). |
+| `lidi_send_static_arp` | Default `true`. Set `false` only for a two-way test link where normal ARP works. |
+
+HIGH's IP is taken from `lidi_send_to` (`<ip>:<port>`, or `[<ipv6>]:<port>`,
+which uses `ip -6 neigh`). It must be a literal IP, not a hostname.
+
+**What gets installed.**
+- `lidi-static-neigh.service` (oneshot, remains active) runs
+  `ip neigh replace <ip> lladdr <mac> dev <if> nud permanent`. It is idempotent,
+  independent of NetworkManager/netplan/systemd-networkd, and starts before
+  `lidi-send`. After a reboot it adds the entry again.
+- `lidi-static-neigh-refresh.timer` + `.service` run the same command 60 s
+  after boot and then every minute.
+- `lidi-send.service` `Requires=` the neighbour unit and refuses to start unless
+  `ip neigh show <ip> dev <if>` lists the MAC as `PERMANENT`.
+
+Changing `lidi_receive_mac`, `lidi_send_to` or `lidi_send_interface` and
+re-running the playbook removes the old entry, adds the new one and restarts
+both services.
+
+**Link down/up.** The kernel flushes permanent entries when the interface is
+taken down (`ip link set <if> down`, ifdown, a network-manager reconfigure, a
+driver reset). Losing carrier alone (a pulled fiber) does not. After a
+down/up the entry is gone, but the timer puts it back within a minute (until
+then LOW's ARP requests go unanswered). `lidi-send` is not restarted. A
+playbook re-run restores a missing entry immediately; so does
+`systemctl restart lidi-static-neigh`.
+
+**Missing interface.** If the interface named in `lidi_send_interface` does not
+appear within 90 s of boot (wrong name, renamed NIC), `lidi-static-neigh` and
+then `lidi-send` fail with result `dependency`. That is intentional: the sender
+does not run without the entry. Check `ip -br link`, `systemctl status
+lidi-static-neigh`.
+
+**Verify** on the LOW host:
+
+```sh
+ip neigh show dev <if>             # <high-ip> lladdr <mac> PERMANENT
+systemctl status lidi-static-neigh lidi-send
+systemctl list-timers lidi-static-neigh-refresh
+```
+
+**Opt out.** `lidi_send_static_arp: false` skips the validation, does not
+render the units or the `lidi-send` dependency, and on re-run stops, disables
+and removes an existing `lidi-static-neigh.service`, its refresh service and
+timer. (The entry is removed when the neighbour service stops.)
 
 ## Verifying the deploy
 

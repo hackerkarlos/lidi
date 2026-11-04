@@ -16,6 +16,12 @@ all:
           lidi_send_from_tcp: "10.10.0.5:5000"
           # Where to send the UDP stream — the receiver's --from address.
           lidi_send_to: "10.20.0.6:6000"
+          # One-way fiber link: LOW can never ARP for HIGH, so pin HIGH's MAC.
+          # Read it once at the HIGH console: ip link show <fiber-interface>
+          # (see README, "One-way link: static ARP"). Quote the MAC.
+          lidi_receive_mac: "aa:bb:cc:dd:ee:ff"
+          lidi_send_interface: "ens1f0"
+          # lidi_send_static_arp: false   # only for a two-way test link
 
     lidi_receive:
       hosts:
