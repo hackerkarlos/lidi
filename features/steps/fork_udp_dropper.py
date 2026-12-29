@@ -49,10 +49,6 @@ class Traffic:
     def forwarded(self):
         return self.seen - self.dropped
 
-    @property
-    def last_packet_at(self):
-        return self.blocks[-1].last_packet_at if self.blocks else 0.0
-
     def client_blocks(self, client_id):
         return [b for b in self.blocks if b.kind != 'heartbeat' and b.client_id == client_id]
 

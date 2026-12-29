@@ -34,9 +34,9 @@ SECOND_CLIENT = 1
 SETTLE_TIMEOUT = 15
 # After this long without traffic the receiver has flushed what it still held.
 FLUSH_DELAY = RESET_TIMEOUT + 1
-# A stable traffic window starts after QUIET_TIME without a packet and lasts WINDOW_TIME.
-QUIET_TIME = 0.5
-WINDOW_TIME = 0.2
+# lidi-send sends a heartbeat when it starts and then one per interval. With none during a
+# scenario every packet is known in advance, so none can make up for one that was lost.
+HEARTBEAT = 3600
 
 
 def numbered_records(label, size):
@@ -85,9 +85,13 @@ def read_counter(port, name):
     return 0
 
 
-def receiver_log(context):
-    with open(os.path.join(context.log_dir, 'lidi_receive.log')) as log:
+def read_log(context, name):
+    with open(os.path.join(context.log_dir, name)) as log:
         return log.read()
+
+
+def receiver_log(context):
+    return read_log(context, 'lidi_receive.log')
 
 
 def is_finished(context, client_id):
@@ -112,10 +116,15 @@ def wait_for_last_packet(context, client_id):
     return end_block().last_packet_at
 
 
+def client_block_count(size):
+    """Start, the full Data blocks, then End with the rest."""
+    return size // BLOCK_DATA + 2
+
+
 def stream_problems(blocks, size):
     """What is wrong with the blocks of a client that sent `size` bytes: Start, the full Data
     blocks, then End with the rest, numbered from 0."""
-    expected = ['start', *['data'] * (size // BLOCK_DATA), 'end']
+    expected = ['start', *['data'] * (client_block_count(size) - 2), 'end']
     problems = []
     if [b.kind for b in blocks] != expected:
         problems.append(f'{len(blocks)} blocks, expected {len(expected)}: '
@@ -157,27 +166,30 @@ def read_udp_counters():
             'received': read_counter(9002, 'lidi_receive_udp_packets')}
 
 
-def stable_window(dropper, read_counters):
-    """The dropper's traffic and lidi's counters, read while no packet was on its way: neither
-    changed during the window. Otherwise a heartbeat could make up for a lost packet."""
+def udp_problems(traffic, counters, client_sizes, dropped):
+    """Compare all packet counts with what one heartbeat and clients sending `client_sizes`
+    bytes must give when only `dropped` packets are lost."""
+    blocks = 1 + sum(client_block_count(size) for size in client_sizes)
+    seen = blocks * PACKETS_PER_BLOCK
+    counted = {'heartbeats': sum(b.kind == 'heartbeat' for b in traffic.blocks),
+               'seen': traffic.seen, 'forwarded': traffic.forwarded, **counters}
+    expected = {'heartbeats': 1, 'seen': seen, 'forwarded': seen - dropped,
+                'sent': seen, 'send_errors': 0, 'received': seen - dropped}
+    return [f'{name} is {counted[name]}, expected {value}'
+            for name, value in expected.items() if counted[name] != value]
+
+
+def settled_traffic(dropper, read_counters, client_sizes, dropped):
+    """The dropper's traffic and lidi's counters once they are as expected, else as they are
+    after SETTLE_TIMEOUT, or as soon as the dropper has failed."""
     deadline = time.monotonic() + SETTLE_TIMEOUT
-    while time.monotonic() < deadline:
-        before = dropper.snapshot()
-        quiet = time.monotonic() - before.last_packet_at
-        if quiet < QUIET_TIME:
-            time.sleep(QUIET_TIME - quiet)
-            continue
+    while True:
         counters = read_counters()
-        time.sleep(WINDOW_TIME)
-        if read_counters() == counters and dropper.snapshot().seen == before.seen:
-            return before, counters
-    raise AssertionError(f'traffic did not stop for {QUIET_TIME + WINDOW_TIME} s')
-
-
-def udp_problems(traffic, counters):
-    expected = {'sent': traffic.seen, 'send_errors': 0, 'received': traffic.forwarded}
-    return [f'{name} is {counters[name]}, expected {value}'
-            for name, value in expected.items() if counters[name] != value]
+        traffic = dropper.snapshot()
+        if (traffic.error is not None or time.monotonic() > deadline
+                or not udp_problems(traffic, counters, client_sizes, dropped)):
+            return traffic, counters
+        time.sleep(0.05)
 
 
 @given('a diode whose packets go through a dropper, with an abort timeout of {seconds:d} seconds')
@@ -185,6 +197,7 @@ def step_start_diode(context, seconds):
     context.block_size = BLOCK_SIZE
     context.repair = REPAIR
     context.max_clients = 2
+    context.heartbeat = HEARTBEAT
     context.reset_timeout = RESET_TIMEOUT
     context.abort_timeout = seconds
     # Any value here makes the receiver listen on 6000, behind the dropper.
@@ -204,9 +217,11 @@ def step_start_diode(context, seconds):
     assert f'reset timeout is {RESET_TIMEOUT} seconds' in log, log
     assert f'connections abort timeout set to {seconds} seconds' in log, log
     start_lidi_send(context)
-    # The sender's first block is a heartbeat; the next one is 10 seconds later.
+    # The sender's first block is a heartbeat.
     assert wait_until(lambda: context.dropper.seen == PACKETS_PER_BLOCK, SETTLE_TIMEOUT), \
         f'expected one heartbeat block, saw {context.dropper.seen} packets'
+    log = read_log(context, 'lidi_send.log')
+    assert f'heartbeat block will be sent every {HEARTBEAT} seconds' in log, log
 
 
 @given('all packets of block {block_id:d} are dropped once')
@@ -310,17 +325,20 @@ def step_check_harness(context):
     last_packet_at = max(b.last_packet_at for b in context.dropper.snapshot().blocks
                          if b.kind != 'heartbeat')
     time.sleep(max(0, last_packet_at + FLUSH_DELAY - time.monotonic()))
-    traffic, counters = stable_window(context.dropper, read_udp_counters)
+    sources = [context.source]
+    if hasattr(context, 'second_source'):
+        sources.append(context.second_source)
+    sizes = [len(source) for source in sources]
+    dropped = context.lost[2] if hasattr(context, 'lost') else 0
+    traffic, counters = settled_traffic(context.dropper, read_udp_counters, sizes, dropped)
     connections = context.sink.snapshot()
     print_summary(context, traffic, counters, connections)
 
-    problems = (udp_problems(traffic, counters)
+    problems = (udp_problems(traffic, counters, sizes, dropped)
                 + traffic.layout_problems(DATAGRAM_SIZE, PACKETS_PER_BLOCK)
-                + stream_problems(traffic.client_blocks(FIRST_CLIENT), len(context.source))
                 + connection_problems(connections, context.expected_connections))
-    if hasattr(context, 'second_source'):
-        problems += stream_problems(traffic.client_blocks(SECOND_CLIENT),
-                                    len(context.second_source))
+    for client_id, size in enumerate(sizes):
+        problems += stream_problems(traffic.client_blocks(client_id), size)
     assert not problems, problems
 
     lost = [(b.block_id, b.kind, b.dropped) for b in traffic.blocks if b.dropped]
