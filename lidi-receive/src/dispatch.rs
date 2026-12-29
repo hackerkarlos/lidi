@@ -1,7 +1,7 @@
 //! Worker that manages active transfers queue and dispatch incoming [`crate::protocol`]
 //! blocks to clients
 
-use crate::ClientLifecycle;
+use crate::{ActiveTransfer, ClientLifecycle};
 #[cfg(all(feature = "heartbeat", feature = "prometheus"))]
 use lidi_command_utils::fork_metrics;
 use lidi_protocol as protocol;
@@ -35,6 +35,8 @@ where
 
     let mut pending_start = collections::HashMap::new();
 
+    let mut transfer_number: u64 = 0;
+
     loop {
         #[cfg(not(feature = "heartbeat"))]
         let message = receiver.for_dispatch.recv()?;
@@ -60,7 +62,7 @@ where
                 pending_start.clear();
 
                 let actives = receiver.active_transfers.clone();
-                for (client_id, client_sendq) in actives {
+                for (client_id, ActiveTransfer { sendq, .. }) in actives {
                     receiver.failed_transfers.insert(client_id);
 
                     let block = protocol::Block::new(
@@ -72,7 +74,7 @@ where
                         None,
                     )?;
 
-                    if let Err(e) = client_sendq.try_send(block) {
+                    if let Err(e) = sendq.try_send(block) {
                         #[cfg(feature = "prometheus")]
                         metrics::counter!("lidi_receive_client_queue_full").increment(1);
                         log::error!("failed to send payload to client {client_id:x}: {e}");
@@ -91,7 +93,7 @@ where
                     pending_start.clear();
 
                     let actives = receiver.active_transfers.clone();
-                    for (client_id, client_sendq) in actives {
+                    for (client_id, ActiveTransfer { sendq, .. }) in actives {
                         let block = protocol::Block::new(
                             None,
                             protocol::BlockType::Abort,
@@ -101,7 +103,7 @@ where
                             None,
                         )?;
 
-                        if let Err(e) = client_sendq.try_send(block) {
+                        if let Err(e) = sendq.try_send(block) {
                             #[cfg(feature = "prometheus")]
                             metrics::counter!("lidi_receive_client_queue_full").increment(1);
                             log::error!("failed to send payload to client {client_id:x}: {e}");
@@ -164,6 +166,15 @@ where
                         receiver.failed_transfers.insert(client_id);
                     }
                     Some(endpoint_id) => {
+                        // Entries are cleared with their session, and only this thread adds
+                        // them: this is a repeated start of a running transfer.
+                        if receiver.active_transfers.contains_key(&client_id) {
+                            log::warn!(
+                                "client {client_id:x}: already active, ignoring its start block"
+                            );
+                            continue;
+                        }
+
                         let (client_sendq, client_recvq) =
                             pending_start.remove(&client_id).unwrap_or_else(|| {
                                 if 0 < receiver.config.client_queue_size {
@@ -178,14 +189,21 @@ where
                         metrics::gauge!("lidi_receive_pending_start_count")
                             .set(pending_start.len() as f64);
 
-                        receiver
-                            .active_transfers
-                            .entry(client_id)
-                            .insert(client_sendq);
+                        transfer_number += 1;
+                        receiver.active_transfers.insert(
+                            client_id,
+                            ActiveTransfer {
+                                number: transfer_number,
+                                sendq: client_sendq,
+                            },
+                        );
 
-                        receiver
-                            .to_clients
-                            .send((endpoint_id, client_id, client_recvq))?;
+                        receiver.to_clients.send((
+                            endpoint_id,
+                            client_id,
+                            transfer_number,
+                            client_recvq,
+                        ))?;
 
                         let mut id = client_id;
                         let last = id.wrapping_add(WINDOW_WIDTH);
@@ -200,7 +218,7 @@ where
             protocol::BlockType::Data | protocol::BlockType::Abort | protocol::BlockType::End => {
                 match receiver.active_transfers.entry(client_id) {
                     dashmap::Entry::Occupied(oe) => {
-                        if let Err(e) = oe.get().try_send(block) {
+                        if let Err(e) = oe.get().sendq.try_send(block) {
                             #[cfg(feature = "prometheus")]
                             metrics::counter!("lidi_receive_client_queue_full").increment(1);
                             log::error!("failed to send block to client {client_id:x}: {e}");

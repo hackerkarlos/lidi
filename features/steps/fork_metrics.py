@@ -101,8 +101,8 @@ def expected_at_start(role):
     return {**fork, **{(name, frozenset()): 0 for name in upstream}}
 
 
-def start_metered_receiver(context, arguments=()):
-    start_receiver(context, 'TCP', [*LISTEN['receive'], *arguments])
+def start_metered_receiver(context, arguments=(), **options):
+    start_receiver(context, 'TCP', [*LISTEN['receive'], *arguments], **options)
 
 
 def start_metered_sender(context, arguments=(), endpoints=1):

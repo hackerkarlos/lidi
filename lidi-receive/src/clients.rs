@@ -1,6 +1,6 @@
 //! Worker that acquires multiplex access and then becomes a `crate::receive::client` worker
 
-use crate::{ClientLifecycle, client, client_reorder};
+use crate::{ActiveTransfer, ClientLifecycle, client, client_reorder};
 #[cfg(feature = "prometheus")]
 use lidi_command_utils::fork_metrics;
 use lidi_protocol as protocol;
@@ -14,13 +14,21 @@ where
     Lifecycle: ClientLifecycle,
 {
     loop {
-        let (endpoint_id, client_id, recvq) = receiver.for_clients.recv()?;
+        let (endpoint_id, client_id, transfer_number, recvq) = receiver.for_clients.recv()?;
 
         let Some(endpoint) = receiver.config.to.get(usize::from(endpoint_id.value())) else {
             log::error!("{}", protocol::Error::InvalidEndpoint(endpoint_id,));
             // A configuration error that must show: a transfer started and aborted.
             #[cfg(feature = "prometheus")]
             drop(fork_metrics::Transfer::start(fork_metrics::RECEIVE));
+            // Else its entry would stay, and make a later start block look repeated.
+            release(
+                &receiver.active_transfers,
+                &receiver.failed_transfers,
+                client_id,
+                transfer_number,
+                true,
+            );
             continue;
         };
 
@@ -58,12 +66,81 @@ where
             let _ = for_client;
         });
 
-        receiver.active_transfers.remove(&client_id);
-
-        if failed {
-            receiver.failed_transfers.insert(client_id);
-        }
+        release(
+            &receiver.active_transfers,
+            &receiver.failed_transfers,
+            client_id,
+            transfer_number,
+            failed,
+        );
 
         thread::yield_now();
+    }
+}
+
+/// Ends transfer `number` of `client_id`, if the client id still is that transfer's: the
+/// dispatcher may have given it up, and another one may have taken the id since.
+fn release(
+    active: &dashmap::DashMap<protocol::ClientId, ActiveTransfer>,
+    failed: &dashmap::DashSet<protocol::ClientId>,
+    client_id: protocol::ClientId,
+    number: u64,
+    has_failed: bool,
+) {
+    // The entry stays locked until it is removed, so that the dispatcher cannot replace it
+    // in between. Lock order: active, then failed.
+    let dashmap::Entry::Occupied(transfer) = active.entry(client_id) else {
+        return;
+    };
+    if transfer.get().number != number {
+        return;
+    }
+    if has_failed {
+        failed.insert(client_id);
+    }
+    transfer.remove();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CLIENT: protocol::ClientId = 0;
+
+    /// `release` of transfer 1, when the entry is that of transfer `active_number`, if any.
+    /// Returns the number left in the entry and whether the client id is marked failed.
+    fn after_release(active_number: Option<u64>, has_failed: bool) -> (Option<u64>, bool) {
+        let active = dashmap::DashMap::new();
+        let failed = dashmap::DashSet::new();
+        if let Some(number) = active_number {
+            let (sendq, _) = crossbeam_channel::unbounded();
+            active.insert(CLIENT, ActiveTransfer { number, sendq });
+        }
+
+        release(&active, &failed, CLIENT, 1, has_failed);
+
+        let left = active.get(&CLIENT).map(|transfer| transfer.number);
+        (left, failed.contains(&CLIENT))
+    }
+
+    #[test]
+    fn own_transfer_that_succeeded_is_removed() {
+        assert_eq!(after_release(Some(1), false), (None, false));
+    }
+
+    #[test]
+    fn own_transfer_that_failed_is_removed_and_marked() {
+        assert_eq!(after_release(Some(1), true), (None, true));
+    }
+
+    #[test]
+    fn later_transfer_with_the_same_client_id_is_left_alone() {
+        assert_eq!(after_release(Some(2), false), (Some(2), false));
+        assert_eq!(after_release(Some(2), true), (Some(2), false));
+    }
+
+    #[test]
+    fn transfer_that_the_dispatcher_removed_is_not_marked() {
+        assert_eq!(after_release(None, true), (None, false));
     }
 }

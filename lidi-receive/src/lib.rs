@@ -120,6 +120,7 @@ impl
         crossbeam_channel::SendError<(
             protocol::EndpointId,
             protocol::ClientId,
+            u64,
             crossbeam_channel::Receiver<protocol::Block>,
         )>,
     > for Error
@@ -128,6 +129,7 @@ impl
         _: crossbeam_channel::SendError<(
             protocol::EndpointId,
             protocol::ClientId,
+            u64,
             crossbeam_channel::Receiver<protocol::Block>,
         )>,
     ) -> Self {
@@ -158,6 +160,14 @@ impl From<tls::Error> for Error {
     fn from(e: tls::Error) -> Self {
         Self::Tls(e)
     }
+}
+
+/// A transfer that blocks are still routed to.
+#[derive(Clone)]
+struct ActiveTransfer {
+    /// Tells it apart from a later transfer with the same client id.
+    number: u64,
+    sendq: crossbeam_channel::Sender<protocol::Block>,
 }
 
 struct Config {
@@ -256,15 +266,16 @@ where
     to_clients: crossbeam_channel::Sender<(
         protocol::EndpointId,
         protocol::ClientId,
+        u64,
         crossbeam_channel::Receiver<protocol::Block>,
     )>,
     for_clients: crossbeam_channel::Receiver<(
         protocol::EndpointId,
         protocol::ClientId,
+        u64,
         crossbeam_channel::Receiver<protocol::Block>,
     )>,
-    active_transfers:
-        dashmap::DashMap<protocol::ClientId, crossbeam_channel::Sender<protocol::Block>>,
+    active_transfers: dashmap::DashMap<protocol::ClientId, ActiveTransfer>,
     failed_transfers: dashmap::DashSet<protocol::ClientId>,
     #[cfg(feature = "prometheus")]
     reblock_queues: std::sync::RwLock<Vec<crossbeam_channel::Receiver<reblock::Message>>>,
@@ -389,7 +400,7 @@ where
                 self.active_transfers
                     .iter()
                     .fold((0usize, 0usize), |(t, m), ref_multi| {
-                        let len = ref_multi.value().len();
+                        let len = ref_multi.value().sendq.len();
                         (t + len, m.max(len))
                     });
             metrics::gauge!("lidi_receive_client_sendq_total_len").set(total as f64);
