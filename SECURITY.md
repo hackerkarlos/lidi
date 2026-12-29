@@ -46,5 +46,9 @@ closed can still reset the connection and cost it the end of a complete stream. 
 have no reset, so consumers on `unix:` must check completeness themselves
 (`lidi-file-receive --hash` does).
 
+With `abort_timeout`, a TLS consumer that stops reading only at the very end, so that
+`close_notify` cannot be sent, can see its stream stop without it and without a reset: the
+stream is truncated, and `lidi-receive` counts the transfer as aborted.
+
 If the source program dies but its connection to `lidi-send` closes normally, `lidi-send`
 cannot know that the stream is incomplete: it is delivered as a complete one.

@@ -185,15 +185,16 @@ where
                             number: transfer_number,
                             sendq: client_sendq,
                         };
-                        // An active one lost its end, and the client ids have come round.
-                        // Dropping its queue fails it.
+                        // The client ids have come round to one still active, such as one
+                        // that lost its end. Dropping its queue fails it, unless all of it
+                        // has already arrived: then it can still finish normally.
                         if receiver
                             .active_transfers
                             .insert(client_id, transfer)
                             .is_some()
                         {
                             log::warn!(
-                                "client {client_id:x}: new transfer, giving up the one still active"
+                                "client {client_id:x}: new transfer, the one still active fails unless all of it has arrived"
                             );
                         }
 
