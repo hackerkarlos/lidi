@@ -38,6 +38,9 @@ use std::{fmt, io, sync};
 pub enum Error {
     /// The data payload of a block is larger than the block can hold.
     DataTooLarge(String),
+    /// Received block bytes, of the given length, are shorter than a block header or than the
+    /// payload length written in that header.
+    InvalidBlockLength(usize),
     /// An underlying I/O operation failed.
     Io(io::Error),
     /// A block carried an unknown or missing block-type byte.
@@ -57,6 +60,7 @@ impl fmt::Display for Error {
     fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
         match self {
             Self::DataTooLarge(s) => write!(fmt, "data too large: {s}"),
+            Self::InvalidBlockLength(len) => write!(fmt, "invalid block length: {len} bytes"),
             Self::Io(e) => write!(fmt, "I/O error: {e}"),
             Self::InvalidBlockType(b) => write!(fmt, "invalid block type: {b:?}"),
             Self::InvalidEndpoint(e) => write!(fmt, "invalid endpoint: {e}"),
@@ -201,6 +205,30 @@ impl RaptorQ {
             );
         }
         packets
+    }
+
+    /// Size in bytes of every datagram of this configuration: the [`SessionId`], the
+    /// `RaptorQ` payload id and one symbol.
+    #[must_use]
+    pub fn datagram_size(&self) -> usize {
+        size_of::<SessionId>()
+            + usize::from(RAPTORQ_HEADER_SIZE)
+            + usize::from(self.max_packet_size)
+    }
+
+    /// Splits a datagram received from the network into its [`SessionId`] and `RaptorQ` packet.
+    ///
+    /// Returns `None` if it does not have exactly [`RaptorQ::datagram_size`] bytes.
+    #[must_use]
+    pub fn parse_datagram(&self, data: &[u8]) -> Option<(SessionId, raptorq::EncodingPacket)> {
+        if data.len() != self.datagram_size() {
+            return None;
+        }
+        let (session_id, packet) = data.split_first_chunk()?;
+        Some((
+            SessionId::from_le_bytes(*session_id),
+            raptorq::EncodingPacket::deserialize(packet),
+        ))
     }
 
     /// Attempts to reconstruct the source data of block `block_id` from the received `packets`.
@@ -445,9 +473,17 @@ impl Block {
     }
 
     /// Wraps raw bytes received from the wire into a [`Block`] without copying.
-    #[must_use]
-    pub const fn deserialize(data: Vec<u8>) -> Self {
-        Self { data }
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` ([`Error::InvalidBlockLength`]) if `data` is shorter than a block
+    /// header, or if the payload length in the header runs past the end of `data`.
+    pub fn deserialize(data: Vec<u8>) -> Result<Self, Error> {
+        let block = Self { data };
+        match block.data.len().checked_sub(SERIALIZE_OVERHEAD) {
+            Some(capacity) if block.payload_len() as usize <= capacity => Ok(block),
+            _ => Err(Error::InvalidBlockLength(block.data.len())),
+        }
     }
 
     /// Maximum number of data bytes that fit in a single block for the given [`RaptorQ`]
@@ -485,5 +521,156 @@ impl fmt::Display for Block {
             self.sequence_number(),
             self.payload_len()
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::{collection, prelude::*};
+
+    const MTU: u16 = 1500;
+    const BLOCK: u32 = 20_000;
+    // 2 bytes of session id, 4 of payload id and a symbol of 1464 bytes.
+    const DATAGRAM: usize = 1470;
+
+    fn raptorq(block: u32) -> RaptorQ {
+        RaptorQ::new(MTU, block, 5).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn datagram(session_id: SessionId, packet: &raptorq::EncodingPacket) -> Vec<u8> {
+        [session_id.to_le_bytes().as_slice(), &packet.serialize()].concat()
+    }
+
+    fn block_bytes(raptorq: &RaptorQ, payload: &[u8]) -> Vec<u8> {
+        Block::new(None, BlockType::Data, raptorq, 7, 42, Some(payload))
+            .unwrap_or_else(|e| panic!("{e}"))
+            .serialized()
+            .to_vec()
+    }
+
+    fn with_payload_len(mut data: Vec<u8>, len: u32) -> Vec<u8> {
+        data[DATA_LEN_OFFSET..SERIALIZE_OVERHEAD].copy_from_slice(&len.to_le_bytes());
+        data
+    }
+
+    fn rejected_length(data: Vec<u8>) -> Option<usize> {
+        match Block::deserialize(data) {
+            Err(Error::InvalidBlockLength(len)) => Some(len),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn datagrams_of_a_wrong_length_are_rejected() {
+        let raptorq = raptorq(BLOCK);
+        for len in [0, 1, 2, 5, 6, DATAGRAM - 1, DATAGRAM + 1] {
+            assert!(raptorq.parse_datagram(&vec![0; len]).is_none(), "{len}");
+        }
+    }
+
+    #[test]
+    fn a_real_packet_is_parsed() {
+        let raptorq = raptorq(BLOCK);
+        let data = block_bytes(&raptorq, b"data");
+        let packets = raptorq.encode(3, &data);
+        let datagram = datagram(0xbeef, &packets[0]);
+        assert_eq!(datagram.len(), DATAGRAM);
+        let parsed = raptorq.parse_datagram(&datagram);
+        assert!(parsed == Some((0xbeef, packets[0].clone())));
+    }
+
+    #[test]
+    fn a_block_shorter_than_its_header_is_rejected() {
+        for len in [0, 1, SERIALIZE_OVERHEAD - 1] {
+            assert_eq!(rejected_length(vec![0; len]), Some(len));
+        }
+    }
+
+    #[test]
+    fn a_payload_length_past_the_data_is_rejected() {
+        for payload_len in [u32::MAX, 90] {
+            let data = with_payload_len(vec![0; 100], payload_len);
+            assert_eq!(rejected_length(data), Some(100), "{payload_len}");
+        }
+    }
+
+    #[test]
+    fn a_payload_filling_the_block_is_accepted() {
+        let data = with_payload_len(vec![0; 100], 89);
+        let block = Block::deserialize(data).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(block.payload().len(), 89);
+    }
+
+    #[test]
+    fn a_real_block_round_trips() {
+        let raptorq = raptorq(BLOCK);
+        let data = block_bytes(&raptorq, b"some data");
+        let block = Block::deserialize(data).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(block.client_id(), 7);
+        assert_eq!(block.sequence_number(), 42);
+        assert!(matches!(block.block_type(), Ok(BlockType::Data)));
+        assert_eq!(block.payload(), b"some data");
+    }
+
+    // Lengths around the valid ones are too rare in a uniform choice up to 9000.
+    fn any_bytes() -> impl Strategy<Value = Vec<u8>> {
+        prop_oneof![
+            collection::vec(any::<u8>(), 0..=9000),
+            collection::vec(any::<u8>(), 0..=20),
+            collection::vec(any::<u8>(), DATAGRAM - 1..=DATAGRAM + 1),
+        ]
+    }
+
+    // Symbol ids of the configuration, of one with larger blocks, and the whole 24 bit range.
+    fn symbol_id() -> impl Strategy<Value = u32> {
+        prop_oneof![0u32..16, 0u32..64, 0u32..1 << 24]
+    }
+
+    // Datagrams of the right size for one block id, with any symbol id and symbol.
+    fn any_symbols() -> impl Strategy<Value = Vec<(u32, u8)>> {
+        collection::vec((symbol_id(), any::<u8>()), 0..48)
+    }
+
+    proptest! {
+        #[test]
+        fn parsing_any_bytes_does_not_panic(data in any_bytes()) {
+            let raptorq = raptorq(BLOCK);
+            prop_assert_eq!(raptorq.parse_datagram(&data).is_some(), data.len() == DATAGRAM);
+            if let Ok(block) = Block::deserialize(data) {
+                prop_assert!(block.payload().len() < block.serialized().len());
+            }
+        }
+
+        // A sender with another configuration, or anyone else, sends such packets.
+        #[test]
+        fn decoding_any_well_sized_datagrams_does_not_panic(
+            symbols in any_symbols(),
+            block_id in any::<u8>(),
+        ) {
+            let raptorq = raptorq(BLOCK);
+            let packets = symbols.into_iter().filter_map(|(symbol, fill)| {
+                let mut data = vec![fill; DATAGRAM];
+                let id = raptorq::PayloadId::new(block_id, symbol);
+                data[2..6].copy_from_slice(&id.serialize());
+                raptorq.parse_datagram(&data).map(|(_, packet)| packet)
+            });
+            if let Some(block) = raptorq.decode(block_id, packets) {
+                let _ = Block::deserialize(block).map(|b| b.payload().len());
+            }
+        }
+    }
+
+    // A datagram longer than the receive buffer is cut down to `mtu` bytes by the kernel, so
+    // every valid datagram must be shorter than that.
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+
+        #[test]
+        fn a_truncated_datagram_never_has_a_valid_length(mtu in 1280..=u16::MAX) {
+            let raptorq = RaptorQ::new(mtu, 4 * u32::from(u16::MAX), 0)
+                .unwrap_or_else(|e| panic!("{e}"));
+            prop_assert!(raptorq.parse_datagram(&vec![0; usize::from(mtu)]).is_none());
+        }
     }
 }

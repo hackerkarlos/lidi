@@ -25,7 +25,6 @@ pub enum ReceiveDatagrams<'a> {
 #[cfg(feature = "receive-native")]
 pub struct ReceiveNative {
     socket: net::UdpSocket,
-    udp_packet_size: u16,
     buffer: Vec<u8>,
 }
 
@@ -34,22 +33,11 @@ impl ReceiveNative {
     fn new(socket: net::UdpSocket, udp_packet_size: u16) -> Self {
         let buffer = vec![0u8; udp_packet_size as usize];
 
-        Self {
-            socket,
-            udp_packet_size,
-            buffer,
-        }
+        Self { socket, buffer }
     }
 
     fn recv(&mut self) -> Result<ReceiveDatagrams<'_>, io::Error> {
         let recv = self.socket.recv(&mut self.buffer)?;
-
-        if recv == 0 {
-            return Err(io::Error::other(format!(
-                "recv {recv} != {}",
-                self.udp_packet_size
-            )));
-        }
 
         Ok(ReceiveDatagrams::Single(&self.buffer[0..recv]))
     }

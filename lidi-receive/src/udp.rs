@@ -5,7 +5,42 @@ use lidi_protocol as protocol;
 use std::{
     io,
     net::{self, ToSocketAddrs},
+    sync, time,
 };
+
+// Counts datagrams that do not have this configuration's size, which are dropped, and warns
+// about them at most once per second. Only those datagrams take the lock.
+#[derive(Default)]
+pub struct Malformed {
+    unreported: u64,
+    last_warning: Option<time::Instant>,
+}
+
+impl Malformed {
+    const WARNING_INTERVAL: time::Duration = time::Duration::from_secs(1);
+
+    fn record(malformed: &sync::Mutex<Self>, count: u64, last_len: usize, expected: usize) {
+        #[cfg(feature = "prometheus")]
+        metrics::counter!("lidi_receive_packets_malformed").increment(count);
+
+        // Nothing can panic while the lock is held, and the counts stay usable if it did.
+        let mut malformed = malformed
+            .lock()
+            .unwrap_or_else(sync::PoisonError::into_inner);
+        malformed.unreported += count;
+        if malformed
+            .last_warning
+            .is_none_or(|at| at.elapsed() >= Self::WARNING_INTERVAL)
+        {
+            log::warn!(
+                "dropped {} malformed datagram(s), the last one of {last_len} bytes instead of {expected}",
+                malformed.unreported
+            );
+            malformed.unreported = 0;
+            malformed.last_warning = Some(time::Instant::now());
+        }
+    }
+}
 
 // Pops a drained batch sent back by reblock, falling back to a fresh, empty `Vec` if none is
 // available yet (e.g. at start-up), mirroring lidi-send's block_recycler.
@@ -39,6 +74,46 @@ fn track_session(
         to_reblock.send(reblock::Message::NewSession(*session_id))?;
     }
     Ok(())
+}
+
+// Parses the datagrams of an mmsg batch. All are assumed to be from the session of the first
+// valid one, which is returned with their packets: those of another session are dropped, and so
+// are the malformed ones. There is no session when no datagram is valid.
+#[cfg(feature = "receive-mmsg")]
+fn parse_batch<Lifecycle>(
+    receiver: &crate::Receiver<Lifecycle>,
+    udp: &socket::Receive,
+    nb_msg: usize,
+) -> (Option<protocol::SessionId>, Vec<raptorq::EncodingPacket>)
+where
+    Lifecycle: ClientLifecycle,
+{
+    let mut batch_session_id = None;
+    let mut nb_malformed = 0;
+    let mut malformed_len = 0;
+
+    let mut packets = take_recycled(receiver);
+    packets.extend((0..nb_msg).filter_map(|i| {
+        let datagram = udp.datagram(i);
+        let Some((datagram_session_id, packet)) = receiver.raptorq.parse_datagram(datagram) else {
+            nb_malformed += 1;
+            malformed_len = datagram.len();
+            return None;
+        };
+        (datagram_session_id == *batch_session_id.get_or_insert(datagram_session_id))
+            .then_some(packet)
+    }));
+
+    if 0 < nb_malformed {
+        Malformed::record(
+            &receiver.malformed,
+            nb_malformed,
+            malformed_len,
+            receiver.raptorq.datagram_size(),
+        );
+    }
+
+    (batch_session_id, packets)
 }
 
 pub fn start<Lifecycle>(
@@ -108,11 +183,18 @@ where
                 #[cfg(feature = "prometheus")]
                 metrics::counter!("lidi_receive_udp_packets").increment(1);
 
-                let (datagram_session_id, packet) = protocol::session_split(datagram);
+                let Some((datagram_session_id, packet)) = receiver.raptorq.parse_datagram(datagram)
+                else {
+                    Malformed::record(
+                        &receiver.malformed,
+                        1,
+                        datagram.len(),
+                        receiver.raptorq.datagram_size(),
+                    );
+                    continue;
+                };
 
                 track_session(&mut session_id, datagram_session_id, to_reblock)?;
-
-                let packet = raptorq::EncodingPacket::deserialize(packet);
 
                 #[cfg(not(feature = "receive-mmsg"))]
                 to_reblock.send(reblock::Message::Packet(packet))?;
@@ -128,20 +210,16 @@ where
                 #[cfg(feature = "prometheus")]
                 metrics::counter!("lidi_receive_udp_packets").increment(nb_msg as u64);
 
-                // assume all datagrams are from the same session
-                let datagram_session_id = protocol::session_split(udp.datagram(0)).0;
+                let (batch_session_id, packets) = parse_batch(receiver, &udp, nb_msg);
 
-                track_session(&mut session_id, datagram_session_id, to_reblock)?;
+                // Reblock expects at least one packet in a batch.
+                let Some(batch_session_id) = batch_session_id else {
+                    receiver.packet_vec_recycler.push(packets);
+                    continue;
+                };
 
-                let mut packets = take_recycled(receiver);
-                packets.extend((0..nb_msg).filter_map(|i| {
-                    let (datagram_session_id, datagram) = protocol::session_split(udp.datagram(i));
-                    if datagram_session_id == session_id {
-                        Some(raptorq::EncodingPacket::deserialize(datagram))
-                    } else {
-                        None
-                    }
-                }));
+                track_session(&mut session_id, batch_session_id, to_reblock)?;
+
                 log::trace!(
                     "UDP recv: sending {} packets to reblock queue",
                     packets.len()

@@ -242,6 +242,8 @@ where
 {
     config: Config,
     raptorq: protocol::RaptorQ,
+    // Shared by all udp workers, so that they warn once per second together.
+    malformed: std::sync::Mutex<udp::Malformed>,
     // Batches drained below are sent back here for the udp worker to reuse, mirroring
     // lidi-send's block_recycler.
     #[cfg(feature = "receive-mmsg")]
@@ -373,6 +375,7 @@ where
         Ok(Self {
             config,
             raptorq,
+            malformed: std::sync::Mutex::default(),
             #[cfg(feature = "receive-mmsg")]
             packet_vec_recycler,
             to_dispatch,

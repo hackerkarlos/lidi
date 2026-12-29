@@ -45,6 +45,14 @@ where
     let decoded = receiver.raptorq.decode(id, packets.drain(..));
     packet_vec_pool.push(packets);
 
+    // A sender with another block size, or stray datagrams, can give a decoded block whose
+    // header does not fit it: it is lost like one that fails to decode.
+    let decoded = decoded.and_then(|block| {
+        protocol::Block::deserialize(block)
+            .inspect_err(|e| log::error!("block {id}: {e}"))
+            .ok()
+    });
+
     match decoded {
         None => {
             #[cfg(feature = "prometheus")]
@@ -58,12 +66,11 @@ where
             #[cfg(feature = "prometheus")]
             metrics::counter!("lidi_receive_blocks_decoded").increment(1);
 
-            log::trace!("block {id} decoded ({} bytes)", block.len());
+            log::trace!("block {id} decoded ({} bytes)", block.serialized().len());
 
-            receiver.to_dispatch.send(dispatch::Message::Block(
-                session_id,
-                protocol::Block::deserialize(block),
-            ))?;
+            receiver
+                .to_dispatch
+                .send(dispatch::Message::Block(session_id, block))?;
         }
     }
 
