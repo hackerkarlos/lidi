@@ -31,8 +31,18 @@ lost and a source packet is lost too. A packet also counts as lost if it arrives
 block was handled or outside the receive window, in a batch (`mmsg` mode) that began with
 another session, or is discarded when another session's packet restarts the window. This
 holds whether the receiver's blocks are smaller or larger than the sender's, although larger
-ones also need enough repair packets to be decoded at all. The closer the two block sizes,
+ones also need enough repair packets to be decoded at all. A late or out-of-window packet is
+not kept as evidence: block ids repeat after 256 blocks, so it cannot be attributed to a
+block, and keeping it could reject a healthy block. The closer the two block sizes,
 the likelier it is: when they differ by one packet (about 1.5 kB at MTU 1500), a single
 packet per block shows it, sent right after the last source packet of the smaller block size,
 so that one short burst can lose both. The `hash` option does not prevent delivery, it only
 logs a value to compare with the sender's.
+
+`lidi-receive` resets the consumer's TCP or TLS connection when it cannot deliver a whole
+transfer, also when its process dies; over TLS only a complete transfer ends with
+`close_notify`. Unix sockets have no reset, so consumers on `unix:` must check completeness
+themselves.
+
+If the source program dies but its connection to `lidi-send` closes normally, `lidi-send`
+cannot know that the stream is incomplete: it is delivered as a complete one.

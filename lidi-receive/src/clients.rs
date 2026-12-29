@@ -45,10 +45,8 @@ where
                 })
                 .unwrap();
 
-            let client_res = client::start(receiver, endpoint_id, endpoint, client_id, &for_client);
-
-            if let Err(e) = client_res {
-                log::error!("client {client_id:x}: {e}");
+            // `client::start` logs its errors.
+            if client::start(receiver, endpoint_id, endpoint, client_id, &for_client).is_err() {
                 failed = true;
             }
 

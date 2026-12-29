@@ -3,7 +3,6 @@
 use crate::ClientLifecycle;
 use lidi_command_utils::config;
 use lidi_protocol as protocol;
-use std::io::Write;
 
 pub fn start<Lifecycle>(
     receiver: &crate::Receiver<Lifecycle>,
@@ -21,7 +20,40 @@ where
         "client {client_id:x}: starting transfer to endpoint {endpoint_id} ({endpoint_options})"
     );
 
-    let mut client = receiver.client_lifecycle.start(endpoint, client_id)?;
+    // Errors are logged here: the oneshot receiver ends the process in `end`.
+    let log_error = |e: &crate::Error| log::error!("client {client_id:x}: {e}");
+
+    let mut client = receiver
+        .client_lifecycle
+        .start(endpoint, client_id)
+        .inspect_err(log_error)?;
+
+    let result = forward(&mut *client, endpoint_options.flush, for_client).inspect_err(log_error);
+
+    // Every way out of a transfer passes here. Unless it is complete, the client still resets
+    // its connection when closed.
+    if let Err(e) = receiver
+        .client_lifecycle
+        .end(client, matches!(result, Ok(true)))
+    {
+        log_error(&e);
+    }
+
+    result.map(|_| ())
+}
+
+/// Writes the transfer to `client`. Returns whether it arrived in full: `false` means that
+/// it was aborted.
+fn forward(
+    client: &mut dyn crate::Client,
+    flush: bool,
+    for_client: &crossbeam_channel::Receiver<protocol::Block>,
+) -> Result<bool, crate::Error> {
+    // Before the first byte, so that no part of the transfer can end normally, even if this
+    // process dies.
+    client
+        .reset_on_close(true)
+        .map_err(|e| crate::Error::Internal(format!("failed to enable reset on close: {e}")))?;
 
     loop {
         let block = for_client.recv()?;
@@ -31,27 +63,21 @@ where
         match block.block_type()? {
             protocol::BlockType::Data => {
                 client.write_all(payload)?;
-                if endpoint_options.flush {
+                if flush {
                     client.flush()?;
                 }
             }
             protocol::BlockType::End => {
                 client.write_all(payload)?;
                 client.flush()?;
-                if let Err(e) = receiver.client_lifecycle.end(client, true) {
-                    log::error!("client {client_id:x}: {e}");
-                }
-                break;
+                client.finish()?;
+                client.reset_on_close(false).map_err(|e| {
+                    crate::Error::Internal(format!("failed to disable reset on close: {e}"))
+                })?;
+                return Ok(true);
             }
-            protocol::BlockType::Abort => {
-                if let Err(e) = receiver.client_lifecycle.end(client, false) {
-                    log::error!("client {client_id:x}: {e}");
-                }
-                break;
-            }
+            protocol::BlockType::Abort => return Ok(false),
             protocol::BlockType::Start | protocol::BlockType::Heartbeat => (),
         }
     }
-
-    Ok(())
 }

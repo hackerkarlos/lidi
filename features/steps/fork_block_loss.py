@@ -137,6 +137,8 @@ def stream_problems(blocks, size):
 def closing_problem(connection, last_packet_at, seconds):
     if connection.closed_at is None:
         return f'still open {seconds} s after the last packet'
+    if connection.close_kind != 'reset':
+        return f'closed with {connection.close_kind}, not a reset'
     delay = connection.closed_at - last_packet_at
     return f'closed {delay:.2f} s after the last packet' if delay > seconds else None
 
@@ -157,6 +159,8 @@ def connection_problems(connections, expected):
         if complete and (len(connection.data), connection.close_kind) != (len(source), 'eof'):
             problems.append(f'connection {number}: {len(connection.data)} of {len(source)} bytes, '
                             f'{connection.close_kind}')
+        if not complete and connection.close_kind != 'reset':
+            problems.append(f'connection {number}: incomplete, but {connection.close_kind}')
     return problems
 
 

@@ -235,3 +235,46 @@ pub fn get_recv_buffer_size(socket: &net::UdpSocket) -> Result<i32, io::Error> {
 pub fn set_recv_buffer_size(socket: &net::UdpSocket, size: i32) -> Result<(), io::Error> {
     setsockopt_buffer_size(socket, size, SO_RCVBUF)
 }
+
+/// Chooses how closing `socket` ends the connection, also when the process dies: with a reset
+/// when `enabled`, so that the peer cannot take what it received for the whole stream, else
+/// normally (the default).
+///
+/// # Errors
+///
+/// Will return `Err` if the underlying `setsockopt` call fails.
+#[cfg(unix)]
+pub fn set_reset_on_close(socket: &net::TcpStream, enabled: bool) -> Result<(), io::Error> {
+    use std::os::fd::AsRawFd;
+
+    // std's `set_linger` is unstable. A linger time of zero is what makes `close` reset.
+    let linger = libc::linger {
+        l_onoff: libc::c_int::from(enabled),
+        l_linger: 0,
+    };
+    let len = libc::socklen_t::try_from(mem::size_of::<libc::linger>())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("len: {e}")))?;
+    // SAFETY: the descriptor is open for as long as `socket` is borrowed, and the pointer and
+    // length describe `linger`, which `setsockopt` only reads.
+    let res = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_LINGER,
+            ptr::addr_of!(linger).cast::<libc::c_void>(),
+            len,
+        )
+    };
+
+    if res == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+/// Does nothing on platforms other than Unix.
+#[cfg(not(unix))]
+pub const fn set_reset_on_close(_socket: &net::TcpStream, _enabled: bool) -> Result<(), io::Error> {
+    Ok(())
+}

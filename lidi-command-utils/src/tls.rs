@@ -1,4 +1,8 @@
-use std::{fmt, io, net, os};
+use std::{fmt, io, net, os, time};
+
+/// After `close_notify`: how long a silent peer is waited for, and any peer at most.
+const CLOSE_SILENCE: time::Duration = time::Duration::from_millis(100);
+const CLOSE_WAIT: time::Duration = time::Duration::from_secs(1);
 
 pub enum Error {
     Config(String),
@@ -98,6 +102,40 @@ impl TcpStream {
         let stream = tls.connect(stream)?;
 
         Ok(Self(stream))
+    }
+
+    /// See [`crate::socket::set_reset_on_close`].
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if the underlying `setsockopt` call fails.
+    pub fn reset_on_close(&self, enabled: bool) -> Result<(), io::Error> {
+        crate::socket::set_reset_on_close(self.0.get_ref(), enabled)
+    }
+
+    /// Sends `close_notify`, which tells the peer that the stream is complete, without waiting
+    /// for its own.
+    ///
+    /// Then reads and discards what the peer sends, until it closes, is silent for a moment or
+    /// a second has passed: it sends TLS 1.3 session tickets, and closing a socket with unread
+    /// data resets the connection, which discards what the peer has not read yet.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if `close_notify` cannot be sent.
+    pub fn close_notify(&mut self) -> Result<(), io::Error> {
+        self.0.shutdown().map_err(io::Error::other)?;
+
+        let mut socket = self.0.get_ref();
+        socket.set_read_timeout(Some(CLOSE_SILENCE))?;
+        let start = time::Instant::now();
+        let mut buffer = [0; 1024];
+        // A read error, such as the timeout, ends the wait as the end of the stream does.
+        while start.elapsed() < CLOSE_WAIT
+            && matches!(io::Read::read(&mut socket, &mut buffer), Ok(1..))
+        {}
+
+        Ok(())
     }
 }
 

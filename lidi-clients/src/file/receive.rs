@@ -487,7 +487,16 @@ where
         } else {
             cursor + remaining
         };
-        match diode.read(&mut buffer[cursor..end])? {
+        let read = match diode.read(&mut buffer[cursor..end]) {
+            // lidi-receive resets the connection when it cannot deliver the whole transfer:
+            // the content ends here, as short as at the end of a stream.
+            Err(e) if e.kind() == io::ErrorKind::ConnectionReset && remaining != 0 => {
+                log::warn!("the connection was reset");
+                0
+            }
+            read => read?,
+        };
+        match read {
             0 => {
                 if 0 < cursor {
                     #[cfg(feature = "hash")]

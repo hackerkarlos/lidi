@@ -1,0 +1,104 @@
+Feature: A consumer can tell an aborted transfer from a complete one
+
+  lidi-receive writes a transfer to its consumer as it arrives. When it cannot complete the
+  transfer, or dies during it, the consumer's connection must end in a reset: a normal end of
+  stream would pass off the part received so far as the whole.
+
+  Scenario: The source resets its connection
+    Given a diode with a consumer
+    When a source sends 5 MB and then resets its connection
+    Then the consumer sees a reset within 5 seconds
+    And lidi-receive logged "aborting transfer"
+
+  Scenario: A block is lost during a transfer
+    Given a diode with a consumer, whose packets go through a dropper that loses block 5
+    When a source sends 2 MB
+    Then the consumer sees a reset within 10 seconds
+
+  Scenario: The sender is killed during a transfer
+    Given a diode with a consumer, with an abort timeout of 3 seconds
+    When a transfer is under way
+    And lidi-send is killed with SIGKILL
+    Then the consumer sees a reset within 5 seconds
+
+  Scenario Outline: lidi-receive dies of <signal> during a transfer to a <kind> consumer
+    Given a diode with a <kind> consumer
+    When a transfer is under way
+    And lidi-receive is killed with <signal>
+    Then the consumer sees a reset within 5 seconds
+
+    Examples:
+      | kind | signal  |
+      | TCP  | SIGKILL |
+      | TCP  | SIGTERM |
+      | TLS  | SIGKILL |
+      | TLS  | SIGTERM |
+
+  # The consumer reads only once lidi-receive has closed, so that data is still queued in the
+  # kernel at that moment: a reset would discard it.
+  Scenario Outline: A slow <kind> consumer gets every byte of <count> transfers of <size> bytes
+    Given a diode with a slow <kind> consumer
+    Then each of <count> transfers of <size> bytes arrives complete and ends normally
+
+    Examples:
+      | kind | count | size   |
+      | TCP  | 50    | 200000 |
+      | TLS  | 5     | 200000 |
+      | TLS  | 5     | 100    |
+
+  Scenario: A source that resets its connection is visible to a TLS consumer
+    Given a diode with a TLS consumer
+    When a source sends 5 MB and then resets its connection
+    Then the consumer sees a reset within 5 seconds
+
+  Scenario: A TLS consumer that never answers close_notify does not hold the worker
+    Given a diode with a TLS consumer that never closes, and one client at a time
+    Then each of 3 transfers of 100000 bytes arrives complete and ends normally
+
+  # One worker and a short client queue: the worker must be free again for the next transfer.
+  Scenario Outline: The consumer <failure>, and the next transfer arrives
+    Given a diode with a consumer that <failure>, one client at a time and a queue of 16 blocks
+    When a source sends 4 MB
+    Then the failed transfer is over and lidi-receive is still running
+    And the next transfer arrives identical
+
+    Examples:
+      | failure                          |
+      | closes its connection mid-stream |
+      | is not listening                 |
+
+  Scenario Outline: lidi-file-receive keeps no partial <transfer> after an abort, <where>
+    Given a diode to lidi-file-receive with "<options>", for a <transfer> transfer
+    When half of the transfer reaches it and the source resets its connection
+    Then lidi-file-receive reports an invalid file size after a reset
+    And no file is left behind
+    And the whole transfer then arrives identical
+
+    Examples:
+      | transfer  | where                      | options                |
+      | file      | with a temporary directory | --hash --tmp-dir {tmp} |
+      | file      | in the output directory    | --hash                 |
+      | file      | without options            |                        |
+      | directory | with a temporary directory | --hash --tmp-dir {tmp} |
+      | directory | in the output directory    | --hash                 |
+
+  Scenario Outline: A reset in the middle of a <transfer> puts what arrived in quarantine, <where>
+    Given a diode to lidi-file-receive with "<options>", for a <transfer> transfer
+    When half of the transfer reaches it and the source resets its connection
+    Then lidi-file-receive reports an invalid file size after a reset
+    And the quarantine holds the part of the file that was received
+    And no file is left behind
+    And the whole transfer then arrives identical
+
+    Examples:
+      | transfer  | where                     | options                                            |
+      | file      | from the output directory | --hash --quarantine {quarantine}                   |
+      | file      | from a temporary one      | --hash --quarantine {quarantine} --tmp-dir {tmp}   |
+      | directory | from the output directory | --hash --quarantine {quarantine}                   |
+
+  # Sent to lidi-file-receive directly: the reset must fall exactly between content and footer.
+  Scenario: A reset after the whole content but before the footer stays an I/O error
+    Given lidi-file-receive with "--hash"
+    When a file transfer without its footer reaches it and is then reset
+    Then lidi-file-receive reports the reset as an I/O error
+    And no file is left behind

@@ -272,15 +272,49 @@ where
 }
 
 /// A destination a decoded transfer can be written to (a TCP/TLS/Unix stream, or stdout).
-pub trait Client: io::Write {}
+///
+/// The default methods do nothing: stdout and Unix sockets cannot tell their reader that a
+/// stream is incomplete.
+pub trait Client: io::Write {
+    /// While `enabled`, closing the destination, however it happens, shows its reader that the
+    /// stream is incomplete.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if the destination cannot be set up so.
+    fn reset_on_close(&mut self, _enabled: bool) -> io::Result<()> {
+        Ok(())
+    }
+
+    /// Tells the reader that the stream is complete. Called once all of it is written.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if the reader cannot be told.
+    fn finish(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
 
 impl Client for io::Stdout {}
 
 #[cfg(feature = "to-tcp")]
-impl Client for net::TcpStream {}
+impl Client for net::TcpStream {
+    fn reset_on_close(&mut self, enabled: bool) -> io::Result<()> {
+        lidi_command_utils::socket::set_reset_on_close(self, enabled)
+    }
+}
 
 #[cfg(feature = "to-tls")]
-impl Client for tls::TcpStream {}
+impl Client for tls::TcpStream {
+    fn reset_on_close(&mut self, enabled: bool) -> io::Result<()> {
+        Self::reset_on_close(self, enabled)
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        self.close_notify()
+    }
+}
 
 #[cfg(feature = "to-unix")]
 impl Client for unix::net::UnixStream {}
