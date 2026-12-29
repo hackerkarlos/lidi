@@ -76,13 +76,19 @@ where
     let mut packets = take_recycled(receiver);
     packets.extend((0..nb_msg).filter_map(|i| {
         let datagram = udp.datagram(i);
-        let Some((datagram_session_id, packet)) = receiver.raptorq.parse_datagram(datagram) else {
+        let Some(datagram_session_id) = receiver.raptorq.datagram_session_id(datagram) else {
             nb_malformed += 1;
             malformed_len = datagram.len();
             return None;
         };
-        (datagram_session_id == *batch_session_id.get_or_insert(datagram_session_id))
-            .then_some(packet)
+        // Checked before parsing, which copies the symbol.
+        if datagram_session_id != *batch_session_id.get_or_insert(datagram_session_id) {
+            return None;
+        }
+        receiver
+            .raptorq
+            .parse_datagram(datagram)
+            .map(|(_, packet)| packet)
     }));
 
     if 0 < nb_malformed {

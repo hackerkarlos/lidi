@@ -52,11 +52,9 @@ where
     #[allow(clippy::cast_precision_loss)]
     metrics::histogram!("lidi_receive_decode_with_n_packets").record(packets.len() as f64);
 
-    // `drain` empties `packets` into the decoder without giving up its allocation, so it can be
-    // pushed back onto the pool below for the next block to reuse. `into_iter()` (clippy's usual
-    // suggestion) would drop the allocation instead, defeating the point of the pool.
-    #[allow(clippy::iter_with_drain)]
-    let decoded = receiver.raptorq.decode(id, packets.drain(..));
+    // `decode` empties `packets` without giving up its allocation, so it can be pushed back
+    // onto the pool below for the next block to reuse.
+    let decoded = receiver.raptorq.decode(id, &mut packets);
     packet_vec_pool.push(packets);
 
     let decoded = match decoded {

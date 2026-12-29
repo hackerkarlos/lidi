@@ -162,11 +162,18 @@ def step_check_no_connection(context):
     assert not connections, [len(c.data) for c in connections]
 
 
+def assert_none_malformed():
+    """The datagrams of a sender with another block size have the right size."""
+    malformed = read_counter(9002, 'lidi_receive_packets_malformed')
+    assert malformed == 0, f'{malformed} datagrams counted as malformed'
+
+
 @then('the consumer gets no wrong byte')
 def step_check_no_wrong_byte(context):
     assert_running(context)
     # Shows that the packets of the mismatched sender did arrive.
     assert read_counter(9002, 'lidi_receive_udp_packets') > TRANSFER_SIZE // SYMBOL_SIZE
+    assert_none_malformed()
     for connection in context.sink.snapshot():
         assert_prefix(connection.data, context.source)
 
@@ -224,6 +231,7 @@ def step_send_small_with_loss(context):
 @then('the consumer gets no wrong byte of the file')
 def step_check_file(context):
     assert_running(context)
+    assert_none_malformed()
     for connection in context.sink.snapshot():
         assert_prefix(connection.data, context.source)
 

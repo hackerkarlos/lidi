@@ -219,19 +219,25 @@ impl RaptorQ {
             + usize::from(self.max_packet_size)
     }
 
+    /// The [`SessionId`] of a datagram received from the network, read without copying it.
+    ///
+    /// Returns `None` if it does not have exactly [`RaptorQ::datagram_size`] bytes.
+    #[must_use]
+    pub fn datagram_session_id(&self, data: &[u8]) -> Option<SessionId> {
+        if data.len() != self.datagram_size() {
+            return None;
+        }
+        data.first_chunk().copied().map(SessionId::from_le_bytes)
+    }
+
     /// Splits a datagram received from the network into its [`SessionId`] and `RaptorQ` packet.
     ///
     /// Returns `None` if it does not have exactly [`RaptorQ::datagram_size`] bytes.
     #[must_use]
     pub fn parse_datagram(&self, data: &[u8]) -> Option<(SessionId, raptorq::EncodingPacket)> {
-        if data.len() != self.datagram_size() {
-            return None;
-        }
-        let (session_id, packet) = data.split_first_chunk()?;
-        Some((
-            SessionId::from_le_bytes(*session_id),
-            raptorq::EncodingPacket::deserialize(packet),
-        ))
+        let session_id = self.datagram_session_id(data)?;
+        let packet = data.get(size_of::<SessionId>()..)?;
+        Some((session_id, raptorq::EncodingPacket::deserialize(packet)))
     }
 
     /// Whether `packet` was encoded with another block size or MTU than this configuration's.
@@ -248,8 +254,7 @@ impl RaptorQ {
     }
 
     /// Attempts to reconstruct the source data of block `block_id` from the received `packets`.
-    /// Accepting any `IntoIterator` (instead of requiring an owned `Vec`) lets callers pass a
-    /// `Vec::drain(..)` so they can recycle the emptied `Vec`'s allocation once decoding is done.
+    /// `packets` is emptied and keeps its allocation, for the caller to reuse.
     ///
     /// Returns `Ok(None)` if not enough packets were received to decode the block.
     ///
@@ -257,25 +262,28 @@ impl RaptorQ {
     ///
     /// Will return `Err` ([`Error::OtherBlockSize`]) if one of the packets
     /// [`is from another block size`](RaptorQ::is_from_other_block_size): decoding the block
-    /// could then give wrong data.
+    /// could then give wrong data, so no packet of it is given to the decoder.
     pub fn decode(
         &self,
         block_id: u8,
-        packets: impl IntoIterator<Item = raptorq::EncodingPacket>,
+        packets: &mut Vec<raptorq::EncodingPacket>,
     ) -> Result<Option<Vec<u8>>, Error> {
+        if packets
+            .iter()
+            .any(|packet| self.is_from_other_block_size(packet))
+        {
+            packets.clear();
+            return Err(Error::OtherBlockSize);
+        }
+
         let mut decoder = raptorq::SourceBlockDecoder::new(
             block_id,
             &self.config,
             u64::from(self.transfer_length),
         );
-        let mut other_block_size = false;
-        // The decoder reads every packet.
-        let data = decoder.decode(packets.into_iter().inspect(|packet| {
-            other_block_size |= self.is_from_other_block_size(packet);
-        }));
-        if other_block_size {
-            return Err(Error::OtherBlockSize);
-        }
+        // `into_iter()`, clippy's suggestion, would drop the allocation.
+        #[allow(clippy::iter_with_drain)]
+        let data = decoder.decode(packets.drain(..));
         Ok(data)
     }
 }
@@ -610,6 +618,18 @@ mod tests {
     }
 
     #[test]
+    fn the_session_id_is_read_only_from_a_datagram_of_the_right_length() {
+        let raptorq = raptorq(BLOCK);
+        let mut data = vec![0; DATAGRAM];
+        data[..2].copy_from_slice(&0xbeef_u16.to_le_bytes());
+        assert_eq!(raptorq.datagram_session_id(&data), Some(0xbeef));
+        for len in [0, 1, 2, DATAGRAM - 1, DATAGRAM + 1] {
+            data.resize(len, 0);
+            assert_eq!(raptorq.datagram_session_id(&data), None, "{len}");
+        }
+    }
+
+    #[test]
     fn a_block_shorter_than_its_header_is_rejected() {
         for len in [0, 1, SERIALIZE_OVERHEAD - 1] {
             assert_eq!(rejected_length(vec![0; len]), Some(len));
@@ -678,13 +698,13 @@ mod tests {
             block_id in any::<u8>(),
         ) {
             let raptorq = raptorq(BLOCK);
-            let packets = symbols.into_iter().filter_map(|(symbol, fill)| {
+            let mut packets: Vec<_> = symbols.into_iter().filter_map(|(symbol, fill)| {
                 let mut data = vec![fill; DATAGRAM];
                 let id = raptorq::PayloadId::new(block_id, symbol);
                 data[2..6].copy_from_slice(&id.serialize());
                 raptorq.parse_datagram(&data).map(|(_, packet)| packet)
-            });
-            if let Ok(Some(block)) = raptorq.decode(block_id, packets) {
+            }).collect();
+            if let Ok(Some(block)) = raptorq.decode(block_id, &mut packets) {
                 let _ = Block::deserialize(block).map(|b| b.payload().len());
             }
         }
@@ -708,21 +728,19 @@ mod tests {
         tx.encode(0, &block_bytes(tx, payload))
     }
 
-    fn without(
-        packets: Vec<raptorq::EncodingPacket>,
-        lost: usize,
-    ) -> impl Iterator<Item = raptorq::EncodingPacket> {
+    fn without(packets: Vec<raptorq::EncodingPacket>, lost: usize) -> Vec<raptorq::EncodingPacket> {
         packets
             .into_iter()
             .enumerate()
-            .filter_map(move |(i, packet)| (i != lost).then_some(packet))
+            .filter_map(|(i, packet)| (i != lost).then_some(packet))
+            .collect()
     }
 
     #[test]
     fn a_block_of_larger_blocks_with_a_lost_packet_is_not_decoded() {
         let payload = vec![7; 10_000];
         let packets = packets_of(&raptorq(2 * BLOCK), &payload);
-        let decoded = raptorq(BLOCK).decode(0, without(packets, 3));
+        let decoded = raptorq(BLOCK).decode(0, &mut without(packets, 3));
         assert!(matches!(decoded, Err(Error::OtherBlockSize)));
     }
 
@@ -730,7 +748,21 @@ mod tests {
     fn a_block_of_smaller_blocks_with_a_lost_packet_is_not_decoded() {
         let payload = vec![7; 10_000];
         let packets = packets_of(&raptorq(BLOCK), &payload);
-        let decoded = raptorq(2 * BLOCK).decode(0, without(packets, 3));
+        let decoded = raptorq(2 * BLOCK).decode(0, &mut without(packets, 3));
+        assert!(matches!(decoded, Err(Error::OtherBlockSize)));
+    }
+
+    #[test]
+    fn a_block_of_another_block_size_never_reaches_the_decoder() {
+        let rx = raptorq(BLOCK);
+        let symbol = |block_id, symbol_id| {
+            let id = raptorq::PayloadId::new(block_id, symbol_id);
+            raptorq::EncodingPacket::new(id, vec![0; 1464])
+        };
+        // The decoder panics on a packet of another block, so this returns only if the
+        // decoder is not given any packet. Symbol 13 is the first no sender of `rx` uses.
+        let mut packets = vec![symbol(0, 13), symbol(1, 0)];
+        let decoded = rx.decode(0, &mut packets);
         assert!(matches!(decoded, Err(Error::OtherBlockSize)));
     }
 
@@ -791,7 +823,7 @@ mod tests {
             let (rx, tx) = (new(rx_repair), new(tx_repair));
             let data = block_bytes(&tx, &[7; 10_000]);
             let packets = tx.encode(0, &data);
-            let decoded = rx.decode(0, without(packets, lost));
+            let decoded = rx.decode(0, &mut without(packets, lost));
             prop_assert!(matches!(decoded, Ok(Some(decoded)) if decoded == data));
         }
     }
