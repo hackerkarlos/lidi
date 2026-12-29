@@ -10,6 +10,8 @@ use std::{env, fmt, net, path};
 
 /// Configuration model (TOML file and command line) shared by the sender and the receiver.
 pub mod config;
+/// Ending the process when a worker cannot continue.
+pub mod fatal;
 /// Content hashing helper used to check transfer integrity.
 #[cfg(feature = "hash")]
 pub mod hash;

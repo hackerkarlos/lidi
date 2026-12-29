@@ -29,9 +29,9 @@ compile_error!(
     "at least one of receive-native, receive-msg, or receive-mmsg features must be enabled"
 );
 
-use lidi_command_utils::config;
 #[cfg(feature = "to-tls")]
 use lidi_command_utils::tls;
+use lidi_command_utils::{config, fatal};
 use lidi_protocol as protocol;
 #[cfg(any(feature = "to-tcp", feature = "prometheus"))]
 use std::net;
@@ -454,7 +454,7 @@ where
                 .name(format!("client_{i}"))
                 .spawn_scoped(scope, move || {
                     if let Err(e) = clients::start(self, i) {
-                        log::error!("fatal client_{i} error: {e}");
+                        fatal::exit(&format!("client_{i}"), &e);
                     }
                 })?;
         }
@@ -463,7 +463,7 @@ where
             .name(String::from("dispatch"))
             .spawn_scoped(scope, move || {
                 if let Err(e) = dispatch::start(self) {
-                    log::error!("fatal dispatch error: {e}");
+                    fatal::exit("dispatch", &e);
                 }
             })?;
 
@@ -486,7 +486,7 @@ where
                 .name(format!("reblock_{port}"))
                 .spawn_scoped(scope, move || {
                     if let Err(e) = reblock::start(self, &for_reblock) {
-                        log::error!("fatal reblock error: {e}");
+                        fatal::exit("reblock", &e);
                     }
                 })?;
 
@@ -494,7 +494,7 @@ where
                 .name(format!("recv_{port}"))
                 .spawn_scoped(scope, move || {
                     if let Err(e) = udp::start(self, *port, &to_reblock) {
-                        log::error!("fatal recv_{port} error: {e}");
+                        fatal::exit(&format!("recv_{port}"), &e);
                     }
                 })?;
         }

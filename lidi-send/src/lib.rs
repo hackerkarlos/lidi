@@ -22,9 +22,9 @@
 #[cfg(not(any(feature = "send-native", feature = "send-msg", feature = "send-mmsg")))]
 compile_error!("at least one of send-native, send-msg, or send-mmsg features must be enabled");
 
-use lidi_command_utils::config;
 #[cfg(feature = "from-tls")]
 use lidi_command_utils::tls;
+use lidi_command_utils::{config, fatal};
 use lidi_protocol as protocol;
 use rand::TryRng;
 #[cfg(any(feature = "heartbeat", feature = "prometheus"))]
@@ -276,7 +276,7 @@ where
                 .name(format!("encode_{port}"))
                 .spawn_scoped(scope, move || {
                     if let Err(e) = encode::start(self, &to_udp) {
-                        log::error!("fatal encode error: {e}");
+                        fatal::exit("encode", &e);
                     }
                 })?;
 
@@ -284,7 +284,7 @@ where
                 .name(format!("send_{port}"))
                 .spawn_scoped(scope, move || {
                     if let Err(e) = udp::start(self, *port, &for_udp) {
-                        log::error!("fatal udp error: {e}");
+                        fatal::exit("udp", &e);
                     }
                 })?;
         }
@@ -299,7 +299,7 @@ where
                 .name(String::from("heartbeat"))
                 .spawn_scoped(scope, move || {
                     if let Err(e) = heartbeat::start(self) {
-                        log::error!("fatal heartbeat error; {e}");
+                        fatal::exit("heartbeat", &e);
                     }
                 })?;
         } else {
@@ -324,7 +324,7 @@ where
                 .name(format!("client_{i}"))
                 .spawn_scoped(scope, move || {
                     if let Err(e) = server::start(self) {
-                        log::error!("fatal client_{i} error: {e}");
+                        fatal::exit(&format!("client_{i}"), &e);
                     }
                 })?;
         }

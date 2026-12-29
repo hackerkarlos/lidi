@@ -35,7 +35,7 @@ fn main() {
         Ok(config) => config,
         Err(e) => {
             eprintln!("{e}");
-            return;
+            process::exit(1);
         }
     };
 
@@ -54,7 +54,7 @@ fn main() {
         Ok(raptorq) => raptorq,
         Err(e) => {
             log::error!("{e}");
-            return;
+            process::exit(1);
         }
     };
 
@@ -67,13 +67,14 @@ fn main() {
         Ok(receiver) => receiver,
         Err(e) => {
             log::error!("{e}");
-            return;
+            process::exit(1);
         }
     };
 
     thread::scope(|scope| {
         if let Err(e) = receiver.start(scope) {
             log::error!("failed to start diode receiver: {e}");
+            process::exit(1);
         }
     });
 }

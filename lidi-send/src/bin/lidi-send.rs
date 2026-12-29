@@ -7,10 +7,13 @@ use lidi_send as send;
 use std::net;
 use std::{
     io::{self, Read},
-    sync, thread,
+    process, sync, thread, time,
 };
 #[cfg(feature = "from-unix")]
 use std::{os::unix, path};
+
+/// Pause after a failed accept: an error such as too many open files lasts a while.
+const ACCEPT_RETRY_DELAY: time::Duration = time::Duration::from_millis(100);
 
 enum Client {
     #[cfg(feature = "from-tcp")]
@@ -45,7 +48,7 @@ fn tcp_listener_loop(
         match client {
             Err(e) => {
                 log::error!("failed to accept TCP client: {e}");
-                return;
+                thread::sleep(ACCEPT_RETRY_DELAY);
             }
             Ok(stream) => {
                 if let Err(e) =
@@ -95,7 +98,7 @@ fn tls_listener_loop(
         match listener.accept() {
             Err(e) => {
                 log::error!("failed to accept TCP(TLS) client: {e}");
-                return;
+                thread::sleep(ACCEPT_RETRY_DELAY);
             }
             Ok(client) => match client {
                 Err(e) => {
@@ -153,7 +156,7 @@ fn unix_listener_loop(
         match client {
             Err(e) => {
                 log::error!("failed to accept client: {e}");
-                return;
+                thread::sleep(ACCEPT_RETRY_DELAY);
             }
             Ok(stream) => {
                 if let Err(e) =
@@ -234,7 +237,7 @@ fn main() {
         Ok(config) => config,
         Err(e) => {
             eprintln!("{e}");
-            return;
+            process::exit(1);
         }
     };
 
@@ -250,20 +253,20 @@ fn main() {
         log::error!(
             "configuration error: at least one 'from' endpoint must be configured in [send] section"
         );
-        return;
+        process::exit(1);
     }
 
     // Validate max_clients is greater than 0
     if config.common.max_clients() == 0 {
         eprintln!("configuration error: max_clients must be greater than 0 (got 0)");
-        std::process::exit(1);
+        process::exit(1);
     }
 
     // Validate MTU minimum (1280 is IPv6 minimum)
     let mtu = config.common.mtu();
     if mtu < 1280 {
         log::error!("configuration error: MTU must be at least 1280 bytes (got {mtu})");
-        return;
+        process::exit(1);
     }
 
     let raptorq = match protocol::RaptorQ::new(
@@ -274,7 +277,7 @@ fn main() {
         Ok(raptorq) => raptorq,
         Err(e) => {
             log::error!("{e}");
-            return;
+            process::exit(1);
         }
     };
 
@@ -282,7 +285,7 @@ fn main() {
         Ok(sender) => sender,
         Err(e) => {
             log::error!("{e}");
-            return;
+            process::exit(1);
         }
     };
 
@@ -296,7 +299,7 @@ fn main() {
                 Ok(endpoint) => protocol::EndpointId::new(endpoint),
                 Err(e) => {
                     log::error!("too many endpoints: {e}");
-                    return;
+                    process::exit(1);
                 }
             };
 
@@ -307,7 +310,7 @@ fn main() {
                         let _ = address;
                         let _ = options;
                         log::error!("TCP endpoint not available (was not enabled at compilation)");
-                        return;
+                        process::exit(1);
                     }
                     #[cfg(feature = "from-tcp")]
                     {
@@ -315,7 +318,7 @@ fn main() {
                             tcp_listener_start(scope, lsender, endpoint_id, options, &address)
                         {
                             log::error!("failed to bind TCP {address}: {e}");
-                            return;
+                            process::exit(1);
                         }
                     }
                 }
@@ -325,7 +328,7 @@ fn main() {
                         let _ = address;
                         let _ = options;
                         log::error!("TLS endpoint not available (was not enabled at compilation)");
-                        return;
+                        process::exit(1);
                     }
                     #[cfg(feature = "from-tls")]
                     {
@@ -333,7 +336,7 @@ fn main() {
                             tls_listener_start(scope, lsender, endpoint_id, options, &address)
                         {
                             log::error!("failed to bind TLS {address}: {e}");
-                            return;
+                            process::exit(1);
                         }
                     }
                 }
@@ -343,7 +346,7 @@ fn main() {
                         let _ = path;
                         let _ = options;
                         log::error!("Unix endpoint not available (was not enabled at compilation)");
-                        return;
+                        process::exit(1);
                     }
                     #[cfg(feature = "from-unix")]
                     {
@@ -352,14 +355,14 @@ fn main() {
                                 "Unix socket path '{}' already exists and cannot be deleted: {e}",
                                 path.display()
                             );
-                            return;
+                            process::exit(1);
                         }
 
                         if let Err(e) =
                             unix_listener_start(scope, lsender, endpoint_id, options, &path)
                         {
                             log::error!("failed to bind Unix {}: {e}", path.display());
-                            return;
+                            process::exit(1);
                         }
                     }
                 }
@@ -368,6 +371,7 @@ fn main() {
 
         if let Err(e) = sender.start(scope) {
             log::error!("failed to start diode sender: {e}");
+            process::exit(1);
         }
     });
 }

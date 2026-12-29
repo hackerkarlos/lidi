@@ -13,7 +13,7 @@ fn main() {
         Ok(config) => config,
         Err(e) => {
             eprintln!("{e}");
-            return;
+            process::exit(1);
         }
     };
 
@@ -32,7 +32,7 @@ fn main() {
         Ok(raptorq) => raptorq,
         Err(e) => {
             log::error!("{e}");
-            return;
+            process::exit(1);
         }
     };
 
@@ -43,7 +43,7 @@ fn main() {
         Ok(sender) => sender,
         Err(e) => {
             log::error!("{e}");
-            return;
+            process::exit(1);
         }
     };
 
@@ -52,6 +52,7 @@ fn main() {
     thread::scope(|scope| {
         if let Err(e) = sender.start(scope) {
             log::error!("failed to start diode sender: {e}");
+            process::exit(1);
         }
 
         let endpoint_options = config::EndpointOptions::default();

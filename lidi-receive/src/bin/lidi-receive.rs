@@ -6,7 +6,7 @@ use lidi_protocol as protocol;
 use std::net;
 #[cfg(feature = "to-unix")]
 use std::os::unix;
-use std::thread;
+use std::{process, thread};
 
 struct Lifecycle {
     #[cfg(feature = "to-tls")]
@@ -87,7 +87,7 @@ fn main() {
         Ok(config) => config,
         Err(e) => {
             eprintln!("{e}");
-            return;
+            process::exit(1);
         }
     };
 
@@ -103,20 +103,20 @@ fn main() {
         log::error!(
             "configuration error: at least one 'to' endpoint must be configured in [receive] section"
         );
-        return;
+        process::exit(1);
     }
 
     // Validate max_clients is greater than 0
     if config.common.max_clients() == 0 {
         eprintln!("configuration error: max_clients must be greater than 0 (got 0)");
-        std::process::exit(1);
+        process::exit(1);
     }
 
     // Validate MTU minimum (1280 is IPv6 minimum)
     let mtu = config.common.mtu();
     if mtu < 1280 {
         log::error!("configuration error: MTU must be at least 1280 bytes (got {mtu})");
-        return;
+        process::exit(1);
     }
 
     let raptorq = match protocol::RaptorQ::new(
@@ -127,7 +127,7 @@ fn main() {
         Ok(raptorq) => raptorq,
         Err(e) => {
             log::error!("{e}");
-            return;
+            process::exit(1);
         }
     };
 
@@ -136,7 +136,7 @@ fn main() {
         Ok(tls) => tls,
         Err(e) => {
             log::error!("{e}");
-            return;
+            process::exit(1);
         }
     };
 
@@ -149,13 +149,14 @@ fn main() {
         Ok(receiver) => receiver,
         Err(e) => {
             log::error!("{e}");
-            return;
+            process::exit(1);
         }
     };
 
     thread::scope(|scope| {
         if let Err(e) = receiver.start(scope) {
             log::error!("failed to start diode receiver: {e}");
+            process::exit(1);
         }
     });
 }
