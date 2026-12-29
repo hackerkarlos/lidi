@@ -21,12 +21,14 @@ services:
     ports:
       - "5000:5000"
     command:
-      - "--from-tcp"
-      - "172.16.0.2:5000"
+      - "--from"
+      - "tcp:172.16.0.2:5000"
       - "--to"
       - "172.16.0.3"
-      - "--to-ports"
+      - "--ports"
       - "6000"
+      - "--repair"
+      - "5"
 
   receive:
     image: diode:receive
@@ -40,8 +42,9 @@ services:
     command:
       - "--from"
       - "172.16.0.3"
-      - "--from-ports"
+      - "--to"
+      - "tcp:172.16.0.1:7000"
+      - "--ports"
       - "6000"
-      - "--to-tcp"
-      - "172.16.0.1:7000"
-
+      - "--repair"
+      - "5"

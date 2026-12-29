@@ -56,6 +56,12 @@ bench:
 test:
     behave --tags=~fail features/*.feature
 
+# Runs the tests in Docker: the full suite without arguments, else
+# `behave --tags=~fail <args>` (see ci/test-docker.sh).
+[positional-arguments]
+test-docker *args:
+    ci/test-docker.sh "$@"
+
 doc:
     sphinx-build doc doc/_build
 
