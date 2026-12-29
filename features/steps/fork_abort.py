@@ -33,6 +33,7 @@ DROPPED_PORT = 6000  # UDP: where lidi-receive listens behind the dropper
 RATE = 4_000_000
 UNDER_WAY = 1_000_000
 SLOW_RECEIVE_BUFFER = 16 * 1024
+SENT_BACK = 4000
 
 
 class Consumer(RawSink):
@@ -58,12 +59,16 @@ class Consumer(RawSink):
             if self.tls:
                 self._receive_tls(client, connection)
             else:
+                self._ready(client)
                 self.reading.wait()
                 self._receive(client, connection)
         except ConnectionResetError:
             self._ended(connection, 'reset')
         finally:
             self._finished(client)
+
+    def _ready(self, client):
+        """Called once a connection is set up, before anything is read from it."""
 
     def _receive(self, client, connection):
         while chunk := client.recv(1 << 16):
@@ -89,6 +94,7 @@ class Consumer(RawSink):
                     self._ended(connection, 'truncated')
                     return
         client.sendall(outgoing.read())  # the TLS 1.3 session tickets
+        self._ready(client)
         self.reading.wait()
         while True:
             try:
@@ -135,8 +141,34 @@ class ClosesFirst(Consumer):
             super()._receive(client, connection)
             return
         while len(connection.data) < 100_000:
-            self._add(connection, client.recv(1 << 16))
+            if not (chunk := client.recv(1 << 16)):
+                self._ended(connection, 'ended before the consumer closed it')
+                return
+            self._add(connection, chunk)
         self._ended(connection, 'closed by the consumer')
+
+
+class SendsBack(Consumer):
+    """Sends data to lidi-receive, which never reads its consumer."""
+
+    def _ready(self, client):
+        client.sendall(bytes(SENT_BACK))
+
+
+class KeepsSending(Consumer):
+    """Sends a byte every few milliseconds until told to stop."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.stop_sending = threading.Event()
+        self.sender = None
+
+    def _ready(self, client):
+        def keep_sending():
+            while not self.stop_sending.wait(0.01):
+                client.sendall(b'x')
+        self.sender = threading.Thread(target=keep_sending, daemon=True)
+        self.sender.start()
 
 
 def server_context(context):
@@ -312,24 +344,38 @@ def step_receiver_logged(context, message):
 
 
 def lidi_connections():
-    """(state, bytes not yet acknowledged) of lidi-receive's sockets to the consumer."""
+    """(state, bytes not yet read, bytes not yet acknowledged) of lidi-receive's sockets to
+    the consumer."""
     listing = subprocess.run(['ss', '-tanH', f'dport = :{SINK_PORT}'],
                              capture_output=True, text=True, check=True).stdout
-    return [(line.split()[0], int(line.split()[2])) for line in listing.splitlines()]
+    return [(state, int(unread), int(queued))
+            for state, unread, queued, *_ in map(str.split, listing.splitlines())]
 
 
-def release_once_closed(context, number):
-    """Let the slow consumer read once lidi-receive has closed, and return what its socket
-    still held then, as (state, bytes queued)."""
+def wait_until_closed(context, number):
+    """Wait for lidi-receive to close its consumer connection, and return what its socket
+    still holds then, as (state, bytes queued)."""
     def closed():
         return not any(state in ('ESTAB', 'SYN-SENT', 'CLOSE-WAIT')
-                       for state, _ in lidi_connections())
+                       for state, *_ in lidi_connections())
     assert wait_until(lambda: len(context.sink.snapshot()) > number, 10), logs(context)
     assert wait_until(closed, 10), f'{lidi_connections()}\n{logs(context)}'
     # TIME-WAIT is what is left of the transfers before.
-    sockets = [(state, queued) for state, queued in lidi_connections() if state != 'TIME-WAIT']
+    return [(state, queued) for state, _, queued in lidi_connections()
+            if state != 'TIME-WAIT']
+
+
+def release_once_closed(context, number):
+    """Let the slow consumer read once lidi-receive has closed."""
+    sockets = wait_until_closed(context, number)
     context.sink.reading.set()
     return sockets
+
+
+def assert_data_queued(sockets):
+    """Without data still queued at the close, a large transfer would not test anything."""
+    assert any(state == 'FIN-WAIT-1' and queued > 0 for state, queued in sockets), (
+        f'nothing was queued when lidi-receive closed: {sockets}')
 
 
 @then('each of {count:d} transfers of {size:d} bytes arrives complete and ends normally')
@@ -348,15 +394,83 @@ def step_transfers(context, count, size):
         got, kind = context.sink.results[number]
         assert (len(got), kind) == (size, 'eof') and got == data, (
             f'transfer {number}: {len(got)} of {size} bytes, {kind}\n{logs(context)}')
-        # Without data still queued at the close, a large transfer would not test anything.
         if slow and size > 10_000:
-            assert any(state == 'FIN-WAIT-1' and queued > 0 for state, queued in sockets), (
-                f'transfer {number}: nothing was queued when lidi-receive closed: {sockets}')
+            assert_data_queued(sockets)
+
+
+def start_slow_diode(context, kind, consumer, **options):
+    start_consumer(context, kind, consumer, slow=True, **options)
+    context.sink.reading.clear()
+    start_receiver(context, kind)
+    start_sender(context)
+
+
+@given('a diode with a slow TCP consumer that sends 4000 bytes back')
+def step_diode_sends_back(context):
+    start_slow_diode(context, 'TCP', SendsBack)
+
+
+@given('a diode with a slow TLS consumer that keeps sending')
+def step_diode_keeps_sending(context):
+    start_slow_diode(context, 'TLS', KeepsSending)
+
+
+@when('a transfer of {size:d} bytes ends once lidi-receive holds what the consumer sent')
+def step_transfer_with_unread_data(context, size):
+    context.data = numbered_records('back', size)
+    with connect_source(context) as source:
+        source.sendall(context.data)
+
+        def unread():
+            return any(state == 'ESTAB' and unread >= SENT_BACK
+                       for state, unread, _ in lidi_connections())
+        assert wait_until(unread, 10), f'{lidi_connections()}\n{logs(context)}'
+    context.sockets = wait_until_closed(context, 0)
+
+
+@when('a transfer of {size:d} bytes is complete and lidi-receive has closed')
+def step_transfer_closed(context, size):
+    context.data = numbered_records('closed', size)
+    with connect_source(context) as source:
+        source.sendall(context.data)
+    context.sockets = wait_until_closed(context, 0)
+    assert_data_queued(context.sockets)
+
+
+@when('a transfer of {size:d} bytes is complete and lidi-receive is still closing')
+def step_transfer_closing(context, size):
+    context.data = numbered_records('closing', size)
+    with connect_source(context) as source:
+        source.sendall(context.data)
+    assert wait_until(lambda: 'finished transfer' in output(context.receiver), 10), logs(context)
+    threading.Event().wait(0.3)
+    assert any(state == 'ESTAB' for state, *_ in lidi_connections()), lidi_connections()
+    # Silence, but too short for lidi-receive to close: it has read all that was sent.
+    context.sink.stop_sending.set()
+    context.sink.sender.join()
+    threading.Event().wait(0.02)
+
+
+@when('the consumer pauses for {seconds:d} seconds')
+def step_pause(context, seconds):
+    threading.Event().wait(seconds)
+
+
+@then('the consumer gets every byte and a normal end')
+def step_every_byte(context):
+    context.sink.reading.set()
+    assert wait_until(lambda: context.sink.results, 10), logs(context)
+    got, kind = context.sink.results[0]
+    assert (len(got), kind) == (len(context.data), 'eof') and got == context.data, (
+        f'{len(got)} of {len(context.data)} bytes, {kind}\n{logs(context)}')
 
 
 @then('the failed transfer is over and lidi-receive is still running')
 def step_failed_over(context):
     assert wait_until(lambda: 'client 0: I/O error' in output(context.receiver), 10), logs(context)
+    if context.failure != 'is not listening':
+        assert [kind for _, kind in context.sink.results] == ['closed by the consumer'], (
+            logs(context))
     assert context.receiver.poll() is None, logs(context)
 
 

@@ -41,8 +41,10 @@ logs a value to compare with the sender's.
 
 `lidi-receive` resets the consumer's TCP or TLS connection when it cannot deliver a whole
 transfer, also when its process dies; over TLS only a complete transfer ends with
-`close_notify`. Unix sockets have no reset, so consumers on `unix:` must check completeness
-themselves.
+`close_notify`. Over TCP and TLS alike, data that the consumer sends after `lidi-receive` has
+closed can still reset the connection and cost it the end of a complete stream. Unix sockets
+have no reset, so consumers on `unix:` must check completeness themselves
+(`lidi-file-receive --hash` does).
 
 If the source program dies but its connection to `lidi-send` closes normally, `lidi-send`
 cannot know that the stream is incomplete: it is delivered as a complete one.

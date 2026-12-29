@@ -95,9 +95,49 @@ impl TryFrom<&crate::config::TlsConfig> for ClientContext {
 
 pub struct TcpStream(openssl::ssl::SslStream<net::TcpStream>);
 
+/// Reads and discards what the peer sends, until it closes, is silent for `CLOSE_SILENCE` or
+/// `CLOSE_WAIT` has passed.
+fn drain(mut socket: &net::TcpStream) -> Result<(), io::Error> {
+    let start = time::Instant::now();
+    let mut buffer = [0; 1024];
+    loop {
+        let left = CLOSE_WAIT.saturating_sub(start.elapsed());
+        if left.is_zero() {
+            log::debug!("the peer is still sending, not waiting longer");
+            return Ok(());
+        }
+        socket.set_read_timeout(Some(left.min(CLOSE_SILENCE)))?;
+        match io::Read::read(&mut socket, &mut buffer) {
+            Ok(0) => return Ok(()),
+            Ok(_) => (),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                log::debug!("the peer is silent, not waiting for it to close");
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 impl TcpStream {
+    /// Connects to a TLS server.
+    ///
+    /// The connection is set to reset on close before the handshake, so that it cannot end
+    /// normally before the caller has sent everything and disarmed it with
+    /// [`Self::reset_on_close`].
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if the connection or the handshake fails.
     pub fn connect(context: &ClientContext, sockaddr: &net::SocketAddr) -> Result<Self, Error> {
         let stream = net::TcpStream::connect(sockaddr)?;
+        crate::socket::set_reset_on_close(&stream, true)?;
         let tls = openssl::ssl::Ssl::new(&context.0)?;
         let stream = tls.connect(stream)?;
 
@@ -114,11 +154,13 @@ impl TcpStream {
     }
 
     /// Sends `close_notify`, which tells the peer that the stream is complete, without waiting
-    /// for its own.
+    /// for its own. Like a write of the payload, it can block for as long as the peer does not
+    /// read.
     ///
-    /// Then reads and discards what the peer sends, until it closes, is silent for a moment or
-    /// a second has passed: it sends TLS 1.3 session tickets, and closing a socket with unread
-    /// data resets the connection, which discards what the peer has not read yet.
+    /// Then reads and discards what the peer sends, such as its TLS 1.3 session tickets,
+    /// until it closes, is silent for a moment or a second has passed: closing a socket with
+    /// unread data resets the connection, which discards what the peer has not read yet. The
+    /// peer has been told by then, so a failure of this part is only logged.
     ///
     /// # Errors
     ///
@@ -126,14 +168,9 @@ impl TcpStream {
     pub fn close_notify(&mut self) -> Result<(), io::Error> {
         self.0.shutdown().map_err(io::Error::other)?;
 
-        let mut socket = self.0.get_ref();
-        socket.set_read_timeout(Some(CLOSE_SILENCE))?;
-        let start = time::Instant::now();
-        let mut buffer = [0; 1024];
-        // A read error, such as the timeout, ends the wait as the end of the stream does.
-        while start.elapsed() < CLOSE_WAIT
-            && matches!(io::Read::read(&mut socket, &mut buffer), Ok(1..))
-        {}
+        if let Err(e) = drain(self.0.get_ref()) {
+            log::debug!("failed to discard what the peer sent: {e}");
+        }
 
         Ok(())
     }

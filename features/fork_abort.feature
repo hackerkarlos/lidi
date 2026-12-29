@@ -118,3 +118,28 @@ Feature: A consumer can tell an aborted transfer from a complete one
     Given lidi-receive-oneshot writing to a closed pipe, and lidi-send-oneshot reading from a connection
     When data is sent through the transfer
     Then lidi-receive-oneshot exits with code 1 and logged "Broken pipe"
+
+  # Unread data at the close resets the connection, which discards what is still queued.
+  Scenario: A consumer that sends data back still gets every byte
+    Given a diode with a slow TCP consumer that sends 4000 bytes back
+    When a transfer of 200000 bytes ends once lidi-receive holds what the consumer sent
+    Then the consumer gets every byte and a normal end
+
+  Scenario: A TLS consumer that reads only after a pause gets every byte
+    Given a diode with a slow TLS consumer
+    When a transfer of 200000 bytes is complete and lidi-receive has closed
+    And the consumer pauses for 2 seconds
+    Then the consumer gets every byte and a normal end
+
+  Scenario: lidi-receive dies right after a complete transfer, with data still queued
+    Given a diode with a slow TCP consumer
+    When a transfer of 200000 bytes is complete and lidi-receive has closed
+    And lidi-receive is killed with SIGKILL
+    Then the consumer gets every byte and a normal end
+
+  # What the consumer sends keeps lidi-receive reading after close_notify, for up to a second.
+  Scenario: lidi-receive dies while it closes a complete TLS transfer
+    Given a diode with a slow TLS consumer that keeps sending
+    When a transfer of 200000 bytes is complete and lidi-receive is still closing
+    And lidi-receive is killed with SIGKILL
+    Then the consumer gets every byte and a normal end

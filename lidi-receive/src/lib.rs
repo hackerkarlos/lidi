@@ -277,7 +277,11 @@ where
 /// stream is incomplete.
 pub trait Client: io::Write {
     /// While `enabled`, closing the destination, however it happens, shows its reader that the
-    /// stream is incomplete.
+    /// stream is incomplete. Only TCP and TLS connections on Unix platforms can do so, by
+    /// resetting.
+    ///
+    /// The transfer fails if this cannot be enabled. Nothing is sent then, and the destination
+    /// is closed normally: its reader sees an empty stream.
     ///
     /// # Errors
     ///
@@ -286,7 +290,8 @@ pub trait Client: io::Write {
         Ok(())
     }
 
-    /// Tells the reader that the stream is complete. Called once all of it is written.
+    /// Tells the reader that the stream is complete, and prepares for closing. Called once all
+    /// of it is written and flushed, and [`Client::reset_on_close`] is disabled.
     ///
     /// # Errors
     ///
@@ -302,6 +307,14 @@ impl Client for io::Stdout {}
 impl Client for net::TcpStream {
     fn reset_on_close(&mut self, enabled: bool) -> io::Result<()> {
         lidi_command_utils::socket::set_reset_on_close(self, enabled)
+    }
+
+    fn finish(&mut self) -> io::Result<()> {
+        // The stream is complete whether this succeeds or not.
+        if let Err(e) = lidi_command_utils::socket::discard_received(self) {
+            log::debug!("failed to discard what the consumer sent: {e}");
+        }
+        Ok(())
     }
 }
 

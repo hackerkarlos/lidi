@@ -70,10 +70,12 @@ fn forward(
             protocol::BlockType::End => {
                 client.write_all(payload)?;
                 client.flush()?;
-                client.finish()?;
+                // The transfer is complete in the kernel: from here on, the process dying must
+                // not discard what is still queued there.
                 client.reset_on_close(false).map_err(|e| {
                     crate::Error::Internal(format!("failed to disable reset on close: {e}"))
                 })?;
+                client.finish()?;
                 return Ok(true);
             }
             protocol::BlockType::Abort => return Ok(false),

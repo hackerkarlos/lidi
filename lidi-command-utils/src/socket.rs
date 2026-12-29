@@ -278,3 +278,31 @@ pub fn set_reset_on_close(socket: &net::TcpStream, enabled: bool) -> Result<(), 
 pub const fn set_reset_on_close(_socket: &net::TcpStream, _enabled: bool) -> Result<(), io::Error> {
     Ok(())
 }
+
+/// Reads and discards what `socket` has already received.
+///
+/// Does not wait for more, and leaves the socket non-blocking. To be used before closing:
+/// closing a socket with unread data resets the connection, which discards what the peer has
+/// not read yet.
+///
+/// Stops after 1 MiB, so that a peer which keeps sending cannot hold the caller.
+///
+/// # Errors
+///
+/// Will return `Err` if the socket cannot be made non-blocking or read.
+pub fn discard_received(mut socket: &net::TcpStream) -> Result<(), io::Error> {
+    socket.set_nonblocking(true)?;
+
+    let mut buffer = [0; 4096];
+    let mut left: usize = 1 << 20;
+    while left > 0 {
+        match io::Read::read(&mut socket, &mut buffer) {
+            Ok(0) => break,
+            Ok(read) => left = left.saturating_sub(read),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => (),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
