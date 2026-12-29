@@ -11,14 +11,13 @@ import urllib.request
 
 from behave import given, then, when
 
-from features.steps.fork_udp_dropper import LossPlan, RawSink, UdpDropper
+from features.steps.fork_udp_dropper import SOURCE_SYMBOLS, LossPlan, RawSink, UdpDropper
 from features.steps.lidi import start_lidi_receive, start_lidi_send
 
 BLOCK_SIZE = 20_000
 REPAIR = 5
 # RaptorQ::new with these values and MTU 1500: 13 source symbols of 1464 bytes, 3 repair
 # packets. The dropper checks the two derived values against the real traffic.
-SOURCE_SYMBOLS = 13
 SYMBOL_SIZE = 1464
 PACKETS_PER_BLOCK = 16
 DATAGRAM_SIZE = 2 + 4 + SYMBOL_SIZE
@@ -27,13 +26,17 @@ BLOCK_DATA = SOURCE_SYMBOLS * SYMBOL_SIZE - 11  # what one block carries of the 
 RECORD_SIZE = 1024
 SECOND_TRANSFER_SIZE = 1_000_000
 RATE = 4_000_000
+RESET_TIMEOUT = 2
 # lidi-send numbers its clients from 0.
 FIRST_CLIENT = 0
 SECOND_CLIENT = 1
 
 SETTLE_TIMEOUT = 15
-# Longer than reset_timeout (2 s): the receiver has flushed what it still held.
-FLUSH_DELAY = 3
+# After this long without traffic the receiver has flushed what it still held.
+FLUSH_DELAY = RESET_TIMEOUT + 1
+# A stable traffic window starts after QUIET_TIME without a packet and lasts WINDOW_TIME.
+QUIET_TIME = 0.5
+WINDOW_TIME = 0.2
 
 
 def numbered_records(label, size):
@@ -102,11 +105,79 @@ def send(context, data, rate):
 
 def wait_for_last_packet(context, client_id):
     """Wait until the client's End block went through the dropper; return the time it did."""
-    def ended():
-        blocks = context.dropper.client_blocks(client_id)
-        return blocks and blocks[-1].kind == 'end' and blocks[-1].packets == PACKETS_PER_BLOCK
-    assert wait_until(ended, SETTLE_TIMEOUT), f'client {client_id:x}: no End block was sent'
-    return context.dropper.client_blocks(client_id)[-1].last_packet_at
+    def end_block():
+        blocks = context.dropper.snapshot().client_blocks(client_id)
+        return next((b for b in blocks if b.kind == 'end' and b.packets == PACKETS_PER_BLOCK), None)
+    assert wait_until(end_block, SETTLE_TIMEOUT), f'client {client_id:x}: no End block was sent'
+    return end_block().last_packet_at
+
+
+def stream_problems(blocks, size):
+    """What is wrong with the blocks of a client that sent `size` bytes: Start, the full Data
+    blocks, then End with the rest, numbered from 0."""
+    expected = ['start', *['data'] * (size // BLOCK_DATA), 'end']
+    problems = []
+    if [b.kind for b in blocks] != expected:
+        problems.append(f'{len(blocks)} blocks, expected {len(expected)}: '
+                        f'Start, {len(expected) - 2} Data, End')
+    if [b.sequence for b in blocks] != list(range(len(blocks))):
+        problems.append('sequence numbers are not consecutive from 0')
+    return problems
+
+
+def closing_problem(connection, last_packet_at, seconds):
+    if connection.closed_at is None:
+        return f'still open {seconds} s after the last packet'
+    delay = connection.closed_at - last_packet_at
+    return f'closed {delay:.2f} s after the last packet' if delay > seconds else None
+
+
+def connection_problems(connections, expected):
+    """Compare every connection the consumer ever got with the `expected` ones, given as
+    (source, whether all of it must have arrived)."""
+    if len(connections) != len(expected):
+        sizes = [len(c.data) for c in connections]
+        return [f'{len(connections)} connections with {sizes} bytes, expected {len(expected)}']
+    problems = []
+    for number, (connection, (source, complete)) in enumerate(zip(connections, expected)):
+        offset = first_difference(connection.data, source)
+        if offset is not None:
+            problems.append(f'connection {number}: wrong data at offset {offset}')
+        if connection.closed_at is None:
+            problems.append(f'connection {number}: still open')
+        if complete and (len(connection.data), connection.close_kind) != (len(source), 'eof'):
+            problems.append(f'connection {number}: {len(connection.data)} of {len(source)} bytes, '
+                            f'{connection.close_kind}')
+    return problems
+
+
+def read_udp_counters():
+    return {'sent': read_counter(9001, 'lidi_send_udp_packets'),
+            'send_errors': read_counter(9001, 'lidi_error_udp_packets'),
+            'received': read_counter(9002, 'lidi_receive_udp_packets')}
+
+
+def stable_window(dropper, read_counters):
+    """The dropper's traffic and lidi's counters, read while no packet was on its way: neither
+    changed during the window. Otherwise a heartbeat could make up for a lost packet."""
+    deadline = time.monotonic() + SETTLE_TIMEOUT
+    while time.monotonic() < deadline:
+        before = dropper.snapshot()
+        quiet = time.monotonic() - before.last_packet_at
+        if quiet < QUIET_TIME:
+            time.sleep(QUIET_TIME - quiet)
+            continue
+        counters = read_counters()
+        time.sleep(WINDOW_TIME)
+        if read_counters() == counters and dropper.snapshot().seen == before.seen:
+            return before, counters
+    raise AssertionError(f'traffic did not stop for {QUIET_TIME + WINDOW_TIME} s')
+
+
+def udp_problems(traffic, counters):
+    expected = {'sent': traffic.seen, 'send_errors': 0, 'received': traffic.forwarded}
+    return [f'{name} is {counters[name]}, expected {value}'
+            for name, value in expected.items() if counters[name] != value]
 
 
 @given('a diode whose packets go through a dropper, with an abort timeout of {seconds:d} seconds')
@@ -114,10 +185,12 @@ def step_start_diode(context, seconds):
     context.block_size = BLOCK_SIZE
     context.repair = REPAIR
     context.max_clients = 2
-    context.abort_timeout = seconds  # 0 leaves it out of the configuration
+    context.reset_timeout = RESET_TIMEOUT
+    context.abort_timeout = seconds
     # Any value here makes the receiver listen on 6000, behind the dropper.
     context.network_drop = 'UdpDropper'
 
+    context.expected_connections = []
     context.loss_plan = LossPlan()
     context.sink = RawSink(context.tcp_receive_port)
     context.sink.start()
@@ -127,6 +200,9 @@ def step_start_diode(context, seconds):
     context.add_cleanup(context.dropper.stop)
 
     start_lidi_receive(context)
+    log = receiver_log(context)
+    assert f'reset timeout is {RESET_TIMEOUT} seconds' in log, log
+    assert f'connections abort timeout set to {seconds} seconds' in log, log
     start_lidi_send(context)
     # The sender's first block is a heartbeat; the next one is 10 seconds later.
     assert wait_until(lambda: context.dropper.seen == PACKETS_PER_BLOCK, SETTLE_TIMEOUT), \
@@ -148,7 +224,7 @@ def step_drop_packets(context, packets, block_id):
 
 @given('all packets of the first block of the transfer are dropped once')
 def step_drop_start(context):
-    block_id = len(context.dropper.blocks) % 256
+    block_id = len(context.dropper.snapshot().blocks) % 256
     context.loss_plan.drop_once(block_id, PACKETS_PER_BLOCK)
     context.lost = (block_id, 'start', PACKETS_PER_BLOCK)
 
@@ -164,20 +240,21 @@ def step_stream_blocks(context, blocks):
 @then('the consumer never receives a byte that differs from the source at the same offset')
 def step_check_prefix(context):
     # Let everything that can still arrive do so: the connection closes, or the receiver has
-    # flushed what it held.
+    # flushed what it held. The last step looks again at all connections.
+    context.expected_connections.append((context.source, False))
     wait_until(lambda: context.sink.results, FLUSH_DELAY)
-    for connection in context.sink.connections:
+    for connection in context.sink.snapshot():
         assert_prefix(connection.data, context.source)
 
 
 @then('the consumer connection closes within {seconds:d} seconds of the last packet')
 def step_check_closed(context, seconds):
-    assert len(context.sink.connections) == 1, f'{len(context.sink.connections)} connections'
     remaining = context.last_packet_at + seconds - time.monotonic()
-    closed = wait_until(lambda: context.sink.results, max(0, remaining))
-    assert closed, f'still open {seconds} s after the last packet'
-    # Again, now that nothing more can arrive.
-    assert_prefix(context.sink.results[0][0], context.source)
+    wait_until(lambda: context.sink.results, max(0, remaining))
+    connections = context.sink.snapshot()
+    assert len(connections) == 1, f'{len(connections)} connections'
+    problem = closing_problem(connections[0], context.last_packet_at, seconds)
+    assert problem is None, problem
 
 
 @then('the receiver never logs "finished transfer" for that client')
@@ -190,8 +267,8 @@ def step_check_not_finished(context):
 @then('the consumer receives nothing')
 def step_check_nothing(context):
     time.sleep(FLUSH_DELAY)
-    assert not context.sink.connections, \
-        f'{len(context.sink.connections)} connections, {context.sink.results!r:.200}'
+    problems = connection_problems(context.sink.snapshot(), [])
+    assert not problems, problems
 
 
 @then('lidi_receive_blocks_decode_failed plus lidi_receive_blocks_lost is at least {value:d}')
@@ -203,53 +280,50 @@ def step_check_loss_counted(context, value):
 
 @then('the consumer receives data identical to the source')
 def step_check_identical(context):
-    assert wait_until(lambda: context.sink.results, SETTLE_TIMEOUT), 'the transfer did not end'
-    data, close_kind = context.sink.results[0]
-    assert_prefix(data, context.source)
-    assert len(data) == len(context.source), f'{len(data)} of {len(context.source)} bytes'
-    assert close_kind == 'eof', close_kind
+    context.expected_connections.append((context.source, True))
+    check_transfer_arrived(context)
     # Shows that the log check of the loss scenarios looks for the right text.
     assert wait_until(lambda: is_finished(context, FIRST_CLIENT), 2), receiver_log(context)
 
 
 @then('a second 1 MB transfer arrives identical')
 def step_second_transfer(context):
-    source = numbered_records('second', SECOND_TRANSFER_SIZE)
-    before = len(context.sink.connections)
-    send(context, source, RATE)
+    context.second_source = numbered_records('second', SECOND_TRANSFER_SIZE)
+    context.expected_connections.append((context.second_source, True))
+    send(context, context.second_source, RATE)
     wait_for_last_packet(context, SECOND_CLIENT)
-    assert wait_until(lambda: len(context.sink.results) > before, SETTLE_TIMEOUT), \
-        'the second transfer did not end'
-    assert len(context.sink.connections) == before + 1
-    data, close_kind = context.sink.results[before]
-    assert_prefix(data, source)
-    assert len(data) == len(source), f'{len(data)} of {len(source)} bytes'
-    assert close_kind == 'eof', close_kind
+    check_transfer_arrived(context)
+
+
+def check_transfer_arrived(context):
+    """Wait for the last expected connection to end, then check all of them."""
+    expected = context.expected_connections
+    wait_until(lambda: len(context.sink.results) >= len(expected), SETTLE_TIMEOUT)
+    problems = connection_problems(context.sink.snapshot(), expected)
+    assert not problems, problems
 
 
 @then('only the chosen packets were lost')
 def step_check_harness(context):
-    """The faults seen are lidi's: the test lost what it meant to lose and nothing else."""
-    dropper = context.dropper
+    """The last step: the faults seen are lidi's, as the test lost what it meant to lose and
+    nothing else, and nothing more reached the consumer once the receiver had flushed."""
+    last_packet_at = max(b.last_packet_at for b in context.dropper.snapshot().blocks
+                         if b.kind != 'heartbeat')
+    time.sleep(max(0, last_packet_at + FLUSH_DELAY - time.monotonic()))
+    traffic, counters = stable_window(context.dropper, read_udp_counters)
+    connections = context.sink.snapshot()
+    print_summary(context, traffic, counters, connections)
 
-    def counters():
-        return (read_counter(9001, 'lidi_send_udp_packets'), dropper.seen,
-                dropper.seen - dropper.dropped, read_counter(9002, 'lidi_receive_udp_packets'))
-
-    def agree():
-        sent, seen, forwarded, received = counters()
-        return sent == seen and forwarded == received
-
-    agreed = wait_until(agree, SETTLE_TIMEOUT)
-    print_summary(context, counters())
-    assert agreed, 'sent %d, seen %d, forwarded %d, received %d' % counters()
-
-    problems = dropper.layout_problems(DATAGRAM_SIZE, PACKETS_PER_BLOCK)
+    problems = (udp_problems(traffic, counters)
+                + traffic.layout_problems(DATAGRAM_SIZE, PACKETS_PER_BLOCK)
+                + stream_problems(traffic.client_blocks(FIRST_CLIENT), len(context.source))
+                + connection_problems(connections, context.expected_connections))
+    if hasattr(context, 'second_source'):
+        problems += stream_problems(traffic.client_blocks(SECOND_CLIENT),
+                                    len(context.second_source))
     assert not problems, problems
-    sequences = [b.sequence for b in dropper.client_blocks(FIRST_CLIENT)]
-    assert sequences == list(range(len(sequences))), 'sequence numbers are not consecutive'
 
-    lost = [(b.block_id, b.kind, b.dropped) for b in dropper.blocks if b.dropped]
+    lost = [(b.block_id, b.kind, b.dropped) for b in traffic.blocks if b.dropped]
     expected = [context.lost] if hasattr(context, 'lost') else []
     assert lost == expected, f'dropped {lost}, expected {expected}'
 
@@ -257,15 +331,15 @@ def step_check_harness(context):
         assert not is_finished(context, FIRST_CLIENT), receiver_log(context)
 
 
-def print_summary(context, counters):
+def print_summary(context, traffic, counters, connections):
     """Measurements of the scenario, visible with `behave --no-capture`."""
-    sent, seen, _, received = counters
-    first = context.sink.connections[0] if context.sink.connections else None
-    after = f'{first.closed_at - context.last_packet_at:+.2f}s' if first and first.closed_at else '-'
-    print(f'SUMMARY {context.scenario.name} | seen={seen} dropped={context.dropper.dropped} '
-          f'sent={sent} received={received} | '
-          f'connections={[(len(d), k) for d, k in context.sink.results]} '
-          f'source={len(context.source)} closed={after} after last packet | '
+    closed = [f'{c.closed_at - context.last_packet_at:+.2f}s' if c.closed_at else 'open'
+              for c in connections]
+    print(f'SUMMARY {context.scenario.name} | seen={traffic.seen} dropped={traffic.dropped} '
+          f'forwarded={traffic.forwarded} {counters} | '
+          f'first client blocks={len(traffic.client_blocks(FIRST_CLIENT))} | '
+          f'connections={[(len(c.data), c.close_kind) for c in connections]} '
+          f'source={len(context.source)} closed={closed} after its last packet | '
           f'blocks_lost={read_counter(9002, "lidi_receive_blocks_lost")} '
           f'decode_failed={read_counter(9002, "lidi_receive_blocks_decode_failed")}')
     for line in receiver_log(context).splitlines():
