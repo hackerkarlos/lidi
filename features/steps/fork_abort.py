@@ -186,7 +186,13 @@ def start_consumer(context, kind='TCP', consumer=Consumer, **options):
     context.add_cleanup(context.sink.reading.set)
 
 
+def unix_path(context):
+    return os.path.join(context.log_dir, 'consumer.sock')
+
+
 def destination(context, kind):
+    if kind == 'Unix':
+        return ['--to', f'unix:{unix_path(context)}']
     if kind == 'TLS':
         return ['--to', f'tls:127.0.0.1:{SINK_PORT}',
                 '--tls-ca', str(context.pki_dir / 'ca.cert.pem')]

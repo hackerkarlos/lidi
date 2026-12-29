@@ -208,7 +208,7 @@ Thus, a configurable timeout is used on the receiver side to decide when to rese
    --reset-timeout <nb_secs>
      (receiver side, default: 2)
 
-The receiver can also close a client connection when no data has been received for a client for a given duration:
+The receiver can also close a client connection when no data has been received for a client for a given duration, or when the client has accepted none for that duration. The latter also covers the TLS handshake. It applies to TCP, TLS and Unix clients, not to the standard output of ``lidi-receive-oneshot``, and does not limit the time a whole transfer takes: a slow client that keeps reading gets everything. The duration must be longer than the longest pause a client makes:
 
 .. code-block:: none
 

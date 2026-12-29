@@ -70,6 +70,10 @@ impl TryFrom<&crate::config::TlsConfig> for ClientContext {
         let options = options.union(openssl::ssl::SslOptions::CIPHER_SERVER_PREFERENCE);
         builder.set_options(options);
 
+        // A write returns after each record it has sent, so that a caller with a write
+        // timeout sees the progress of a long one.
+        builder.set_mode(openssl::ssl::SslMode::ENABLE_PARTIAL_WRITE);
+
         if let Some(certificate) = &config.certificate {
             builder.set_certificate_chain_file(certificate)?;
         }
@@ -136,12 +140,52 @@ impl TcpStream {
     ///
     /// Will return `Err` if the connection or the handshake fails.
     pub fn connect(context: &ClientContext, sockaddr: &net::SocketAddr) -> Result<Self, Error> {
+        Self::connect_with_timeout(context, sockaddr, None)
+    }
+
+    /// Like [`Self::connect`], but with a `timeout` also gives up when the server lets a read
+    /// or a write of the handshake wait that long. Afterwards reads wait without limit, and
+    /// writes keep the timeout: see [`Self::set_write_timeout`].
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if the connection or the handshake fails, or if `timeout` is zero.
+    pub fn connect_with_timeout(
+        context: &ClientContext,
+        sockaddr: &net::SocketAddr,
+        timeout: Option<time::Duration>,
+    ) -> Result<Self, Error> {
         let stream = net::TcpStream::connect(sockaddr)?;
         crate::socket::set_reset_on_close(&stream, true)?;
+        stream.set_read_timeout(timeout)?;
+        stream.set_write_timeout(timeout)?;
         let tls = openssl::ssl::Ssl::new(&context.0)?;
-        let stream = tls.connect(stream)?;
+        let stream = tls.connect(stream).map_err(|e| match (e, timeout) {
+            (openssl::ssl::HandshakeError::WouldBlock(_), Some(timeout)) => {
+                Error::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "the consumer did not answer for {} seconds",
+                        timeout.as_secs()
+                    ),
+                ))
+            }
+            (e, _) => e.into(),
+        })?;
+        stream.get_ref().set_read_timeout(None)?;
 
         Ok(Self(stream))
+    }
+
+    /// Limits how long a write, also that of [`Self::close_notify`], waits for the peer to
+    /// read. One that has waited so long fails with [`io::ErrorKind::WouldBlock`] and can be
+    /// tried again.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if `timeout` is zero or cannot be set.
+    pub fn set_write_timeout(&self, timeout: Option<time::Duration>) -> Result<(), io::Error> {
+        self.0.get_ref().set_write_timeout(timeout)
     }
 
     /// See [`crate::socket::set_reset_on_close`].
@@ -166,7 +210,10 @@ impl TcpStream {
     ///
     /// Will return `Err` if `close_notify` cannot be sent.
     pub fn close_notify(&mut self) -> Result<(), io::Error> {
-        self.0.shutdown().map_err(io::Error::other)?;
+        // The socket's own error, which tells a write timeout apart.
+        self.0
+            .shutdown()
+            .map_err(|e| e.into_io_error().unwrap_or_else(io::Error::other))?;
 
         if let Err(e) = drain(self.0.get_ref()) {
             log::debug!("failed to discard what the peer sent: {e}");

@@ -182,7 +182,8 @@ Example: `tcp[hash=true]:127.0.0.1:4000`
 
 ### abort_timeout
 - **Default:** disabled (no timeout)
-- **Behaviour:** If a client receives no data for this duration, its connection is closed
+- **Behaviour:** If a client receives no data for this duration, its connection is closed. So is the connection of a TCP, TLS or Unix client that accepts no data for this duration, or that does not answer the TLS handshake for this duration. A client that reads slowly but steadily is not affected, however long the transfer takes
+- **Choosing a value:** it must be longer than the longest pause a client makes
 - **Purpose:** Reclaim resources from stale or disconnected downstream clients
 
 ---

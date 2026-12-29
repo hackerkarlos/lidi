@@ -542,7 +542,7 @@ pub struct Receive {
         feature = "command-line",
         clap(
             long,
-            help = "Duration in seconds without data for a client before closing the client connection"
+            help = "Duration in seconds without data for a client, or without the client reading, before closing the client connection"
         )
     )]
     abort_timeout: Option<u64>,
@@ -617,6 +617,9 @@ impl Receive {
     }
 
     /// Duration without data for a client before its connection is closed, or `None` when disabled.
+    ///
+    /// It also limits how long a client may go without reading, so it must be longer than the
+    /// longest pause a client makes.
     #[must_use]
     pub fn abort_timeout(&self) -> Option<time::Duration> {
         self.abort_timeout.map(time::Duration::from_secs)

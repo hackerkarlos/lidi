@@ -44,26 +44,38 @@ RESET_TIMEOUT = 2  # lidi-receive's default
 
 class Holds(Consumer):
     """Leaves its first `held` connections unread until `release` is set, and then reads them,
-    or, with `close` set, closes them with a reset. Later connections are read at once."""
+    or, with `close` set, resets them. Later connections are read at once. A TLS connection is
+    held after its handshake, or before it with `handshake` unset."""
 
-    def __init__(self, *args, held=1, **kwargs):
+    def __init__(self, *args, held=1, handshake=True, **kwargs):
         super().__init__(*args, **kwargs)
         self.held = held
+        self.handshake = handshake
         self.release = threading.Event()
         self.close = False
+        self._this = threading.local()
 
-    def is_held(self, connection):
+    def _hold(self, client):
         with self._lock:
-            return any(c is connection for c in self._connections[:self.held])
-
-    def _receive(self, client, connection):
-        if self.is_held(connection):
+            held = any(c is self._this.connection for c in self._connections[:self.held])
+        if held:
             self.release.wait()
             if self.close:
                 client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
-                self._ended(connection, 'closed by the consumer')
-                return
-        super()._receive(client, connection)
+                raise ConnectionResetError
+
+    def _read(self, client, connection):
+        self._this.connection = connection
+        if not self.handshake:
+            try:
+                self._hold(client)
+            except ConnectionResetError:
+                pass
+        super()._read(client, connection)
+
+    def _ready(self, client):
+        if self.handshake:
+            self._hold(client)
 
 
 @given('a metered diode with a consumer that holds its first connection')
@@ -106,11 +118,10 @@ def step_release(context, release):
     context.sink.release.set()
     assert wait_until(lambda: metric('receive', 'lidi_transfers_total', result='aborted') >= 1,
                       SETTLE), logs(context)
-    first = context.sink.snapshot()[0]
     assert wait_until(lambda: context.sink.snapshot()[0].close_kind, SETTLE), logs(context)
     first = context.sink.snapshot()[0]
-    expected = 'closed by the consumer' if context.sink.close else 'reset'
-    assert first.close_kind == expected, logs(context)
+    # A consumer that closes has read nothing; one that reads again gets what was sent to it.
+    assert (first.close_kind, not first.data) == ('reset', context.sink.close), logs(context)
     # The count is made just before the worker lets go of its client number.
     time.sleep(0.5)
 
