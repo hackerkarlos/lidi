@@ -1,6 +1,8 @@
 //! Worker that gets a client socket and becomes a `crate::send::client` worker
 
 use crate::client;
+#[cfg(feature = "prometheus")]
+use lidi_command_utils::fork_metrics;
 use lidi_protocol as protocol;
 use std::{io::Read, sync};
 
@@ -24,7 +26,14 @@ where
 
         let client_id = new_client_id();
 
+        #[cfg(feature = "prometheus")]
+        let transfer = fork_metrics::Transfer::start(fork_metrics::SEND);
+
         let client_res = client::start(sender, endpoint_id, endpoint_options, client_id, client);
+
+        // Finished once the End block is handed over, before it is on the wire.
+        #[cfg(feature = "prometheus")]
+        transfer.end(client_res.is_ok());
 
         if let Err(e) = client_res {
             log::error!("client {client_id:x}: error: {e}");

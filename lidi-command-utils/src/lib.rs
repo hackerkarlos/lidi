@@ -12,6 +12,9 @@ use std::{env, fmt, net, path};
 pub mod config;
 /// Ending the process when a worker cannot continue.
 pub mod fatal;
+/// The fork's transfer metrics.
+#[cfg(feature = "prometheus")]
+pub mod fork_metrics;
 /// Content hashing helper used to check transfer integrity.
 #[cfg(feature = "hash")]
 pub mod hash;
@@ -125,18 +128,29 @@ fn init_logger(
     )
 }
 
-#[allow(clippy::unnecessary_wraps)]
-fn init_prometheus(prometheus_listen: Option<net::SocketAddr>) -> Result<(), Error> {
+#[allow(clippy::unnecessary_wraps, unused_variables)]
+fn init_prometheus(
+    prometheus_listen: Option<net::SocketAddr>,
+    role: Role,
+    config: &config::Config,
+) -> Result<(), Error> {
     #[allow(unused)]
     if let Some(prometheus_listen) = prometheus_listen {
         #[cfg(not(feature = "prometheus"))]
         log::warn!("Prometheus is configured, but Prometheus was not enabled at compilation");
 
         #[cfg(feature = "prometheus")]
-        metrics_exporter_prometheus::PrometheusBuilder::new()
-            .with_http_listener(prometheus_listen)
-            .install()
-            .map_err(Error::Prometheus)?;
+        fork_metrics::serve(
+            prometheus_listen,
+            match role {
+                Role::Send => fork_metrics::SEND,
+                Role::Receive => fork_metrics::RECEIVE,
+            },
+            config.common.block(),
+            config.common.repair(),
+            config.common.mtu(),
+        )
+        .map_err(Error::Prometheus)?;
     }
 
     Ok(())
@@ -269,7 +283,7 @@ pub fn command_arguments(
     }
 
     if prometheus_init {
-        init_prometheus(prometheus_listen)?;
+        init_prometheus(prometheus_listen, role, &config)?;
     }
 
     Ok(config)

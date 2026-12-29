@@ -1,6 +1,8 @@
 //! Worker that actually receives packets from the UDP diode link
 
 use crate::{ClientLifecycle, reblock, socket, throttle::Throttle};
+#[cfg(feature = "prometheus")]
+use lidi_command_utils::fork_metrics;
 use lidi_protocol as protocol;
 use std::{
     io,
@@ -169,6 +171,8 @@ where
             socket::ReceiveDatagrams::Single(datagram) => {
                 #[cfg(feature = "prometheus")]
                 metrics::counter!("lidi_receive_udp_packets").increment(1);
+                #[cfg(feature = "prometheus")]
+                fork_metrics::add_packets(fork_metrics::RECEIVE, 1);
 
                 let Some((datagram_session_id, packet)) = receiver.raptorq.parse_datagram(datagram)
                 else {
@@ -196,6 +200,8 @@ where
             socket::ReceiveDatagrams::Multiple(nb_msg, _) => {
                 #[cfg(feature = "prometheus")]
                 metrics::counter!("lidi_receive_udp_packets").increment(nb_msg as u64);
+                #[cfg(feature = "prometheus")]
+                fork_metrics::add_packets(fork_metrics::RECEIVE, nb_msg as u64);
 
                 let (batch_session_id, packets) = parse_batch(receiver, &udp, nb_msg);
 

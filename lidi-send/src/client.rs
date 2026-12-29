@@ -1,6 +1,8 @@
 //! Worker that reads data from a client socket and split it into [`crate::protocol`] blocks
 
 use lidi_command_utils::config;
+#[cfg(feature = "prometheus")]
+use lidi_command_utils::fork_metrics;
 use lidi_protocol as protocol;
 use std::io;
 
@@ -79,6 +81,8 @@ where
         sequence_number = sequence_number.wrapping_add(1);
 
         transmitted += cursor;
+        #[cfg(feature = "prometheus")]
+        fork_metrics::add_bytes(fork_metrics::SEND, cursor as u64);
         cursor = 0;
 
         if 0 == read {

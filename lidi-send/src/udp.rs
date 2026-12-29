@@ -1,6 +1,8 @@
 //! Worker that encodes protocol blocks into `RaptorQ` packets
 
 use crate::socket;
+#[cfg(feature = "prometheus")]
+use lidi_command_utils::fork_metrics;
 use lidi_protocol as protocol;
 use std::{
     io, iter,
@@ -99,6 +101,8 @@ pub fn start<C>(
         } else {
             #[cfg(feature = "prometheus")]
             metrics::counter!("lidi_send_udp_packets").increment(nb_packets as u64);
+            #[cfg(feature = "prometheus")]
+            fork_metrics::add_packets(fork_metrics::SEND, nb_packets as u64);
         }
     }
 }

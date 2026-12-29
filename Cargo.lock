@@ -765,11 +765,13 @@ dependencies = [
  "libc",
  "log",
  "log4rs",
+ "metrics",
  "metrics-exporter-prometheus",
  "mimalloc",
  "openssl",
  "serde",
  "simplelog",
+ "tokio",
  "toml",
  "twox-hash",
 ]

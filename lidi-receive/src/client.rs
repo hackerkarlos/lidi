@@ -2,6 +2,8 @@
 
 use crate::ClientLifecycle;
 use lidi_command_utils::config;
+#[cfg(feature = "prometheus")]
+use lidi_command_utils::fork_metrics;
 use lidi_protocol as protocol;
 
 pub fn start<Lifecycle>(
@@ -19,6 +21,10 @@ where
     log::info!(
         "client {client_id:x}: starting transfer to endpoint {endpoint_id} ({endpoint_options})"
     );
+
+    // Before connecting, so that a consumer that is down gives an aborted transfer.
+    #[cfg(feature = "prometheus")]
+    let transfer = fork_metrics::Transfer::start(fork_metrics::RECEIVE);
 
     // Errors are logged here: the oneshot receiver ends the process in `end`.
     let log_error = |e: &crate::Error| log::error!("client {client_id:x}: {e}");
@@ -38,6 +44,9 @@ where
     {
         log_error(&e);
     }
+
+    #[cfg(feature = "prometheus")]
+    transfer.end(matches!(result, Ok(true)));
 
     result.map(|_| ())
 }
@@ -63,12 +72,16 @@ fn forward(
         match block.block_type()? {
             protocol::BlockType::Data => {
                 client.write_all(payload)?;
+                #[cfg(feature = "prometheus")]
+                fork_metrics::add_bytes(fork_metrics::RECEIVE, payload.len() as u64);
                 if flush {
                     client.flush()?;
                 }
             }
             protocol::BlockType::End => {
                 client.write_all(payload)?;
+                #[cfg(feature = "prometheus")]
+                fork_metrics::add_bytes(fork_metrics::RECEIVE, payload.len() as u64);
                 client.flush()?;
                 // The transfer is complete in the kernel: from here on, the process dying must
                 // not discard what is still queued there.

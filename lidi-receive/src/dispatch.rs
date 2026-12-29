@@ -2,6 +2,8 @@
 //! blocks to clients
 
 use crate::ClientLifecycle;
+#[cfg(all(feature = "heartbeat", feature = "prometheus"))]
+use lidi_command_utils::fork_metrics;
 use lidi_protocol as protocol;
 #[cfg(feature = "heartbeat")]
 use std::time;
@@ -134,7 +136,10 @@ where
 
         let client_id = block.client_id();
 
-        if receiver.failed_transfers.contains(&client_id) {
+        // A heartbeat block carries the client number 0, like the first transfer.
+        if !matches!(block_type, protocol::BlockType::Heartbeat)
+            && receiver.failed_transfers.contains(&client_id)
+        {
             log::trace!("ignoring packet for failed client {client_id:x}");
             continue;
         }
@@ -145,6 +150,8 @@ where
                 {
                     log::debug!("heartbeat received");
                     last_heartbeat = time::Instant::now();
+                    #[cfg(feature = "prometheus")]
+                    fork_metrics::heartbeat_seen(fork_metrics::RECEIVE);
                 }
             }
 

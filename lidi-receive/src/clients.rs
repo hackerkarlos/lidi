@@ -1,6 +1,8 @@
 //! Worker that acquires multiplex access and then becomes a `crate::receive::client` worker
 
 use crate::{ClientLifecycle, client, client_reorder};
+#[cfg(feature = "prometheus")]
+use lidi_command_utils::fork_metrics;
 use lidi_protocol as protocol;
 use std::thread;
 
@@ -16,6 +18,9 @@ where
 
         let Some(endpoint) = receiver.config.to.get(usize::from(endpoint_id.value())) else {
             log::error!("{}", protocol::Error::InvalidEndpoint(endpoint_id,));
+            // A configuration error that must show: a transfer started and aborted.
+            #[cfg(feature = "prometheus")]
+            drop(fork_metrics::Transfer::start(fork_metrics::RECEIVE));
             continue;
         };
 

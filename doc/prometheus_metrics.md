@@ -23,6 +23,49 @@ prometheus_listen = "disabled"  # or omit the setting
 
 ---
 
+## Transfer Metrics (both sides)
+
+These series of this fork are what monitoring and lidi-mirror read. Each carries
+`role="send"` (lidi-send) or `role="receive"` (lidi-receive). All exist, at 0 (`lidi_info` at 1),
+from the first answer of the metrics port: a missing series means that metrics are off, which is
+the default (set `prometheus_listen`, or `--prometheus-listen`). The oneshot binaries serve no
+metrics.
+
+| Series | Type | On lidi-send | On lidi-receive |
+|---|---|---|---|
+| `lidi_transfers_total{result="started"}` | counter | A source connection taken up by a client worker | A transfer whose start arrived, taken up by a client worker, before connecting to the consumer |
+| `lidi_transfers_total{result="finished"}` | counter | The end block was handed to the encoder. Its packets may not be on the wire yet | The consumer got the whole transfer and a normal end |
+| `lidi_transfers_total{result="aborted"}` | counter | The source could not be read, or the transfer not passed on | Every other end of a started transfer |
+| `lidi_active_transfers` | gauge | Started and neither finished nor aborted | The same |
+| `lidi_bytes_total` | counter | Payload bytes read from sources and passed on, counted a block at a time | Payload bytes written to consumers |
+| `lidi_packets_total` | counter | UDP datagrams sent, heartbeats included; failed sends are not (equals `lidi_send_udp_packets`) | UDP datagrams received, heartbeats and malformed ones included (equals `lidi_receive_udp_packets`) |
+| `lidi_last_heartbeat_unix_seconds` | gauge | Not exposed | Unix time, with a fraction, at which the last heartbeat arrived; 0 until the first |
+| `lidi_uptime_seconds` | gauge | Whole seconds since start, updated every second | The same |
+| `lidi_info{version,block_bytes,repair_pct,mtu}` | gauge | Always 1. The labels are the version and the configured (not the rounded down, effective) block size, repair percentage and MTU | The same |
+
+Each started transfer ends exactly once, as finished or as aborted, so at rest
+`lidi_active_transfers` is started - finished - aborted. All series restart at 0 with the process.
+
+On lidi-receive:
+
+- A consumer that cannot be reached gives a started and aborted transfer.
+- So does a transfer for an endpoint that lidi-receive is not configured with.
+- Data that arrives without a start block is no transfer and is not counted here.
+- A block lost just before the link goes idle can leave `lidi_receive_blocks_lost` and
+  `lidi_receive_blocks_decode_failed` at 0. With `abort_timeout` set the transfer is then counted
+  as aborted; without it, it stays active.
+
+A source that sends a transfer is counted by both sides separately: lidi-send can report
+finished for a transfer that lidi-receive aborts, because the diode gives no answer.
+
+lidi-receive also creates `lidi_receive_packets_malformed`, `lidi_receive_blocks_lost`,
+`lidi_receive_blocks_decode_failed`, `lidi_receive_client_queue_full`,
+`lidi_receive_heartbeat_missed` and `lidi_receive_udp_packets` at start, and lidi-send
+`lidi_send_udp_packets` and `lidi_error_udp_packets`, all at 0, so that alerts on them work before
+the first event.
+
+---
+
 ## Sender Metrics (`lidi-send`)
 
 ### Counter: `lidi_send_udp_packets`
