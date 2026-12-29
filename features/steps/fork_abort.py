@@ -524,3 +524,103 @@ def step_whole_transfer(context):
         with open(path, 'rb') as file:
             return file.read() == context.file_data
     assert wait_until(arrived, 10), output(context.file_receiver)
+
+
+def start_oneshot(context, receive_arguments=(), stdout=None):
+    """lidi-receive-oneshot, and lidi-send-oneshot with a connection to the test as stdin."""
+    arguments = ['--from', '127.0.0.1', '--ports', str(UDP_PORT),
+                 # The destination is required but never connected to.
+                 '--to', f'tcp:127.0.0.1:{SINK_PORT}', *CODING, *receive_arguments]
+    if stdout is None:
+        context.receiver = start(context, 'lidi-receive-oneshot', arguments)
+    else:
+        errors = os.path.join(context.log_dir, 'lidi-receive-oneshot')
+        with open(f'{errors}.stderr', 'wb') as stderr:
+            context.receiver = subprocess.Popen(
+                [f'{context.bin_dir}lidi-receive-oneshot', *arguments],
+                stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
+        context.receiver.output_prefix = errors
+        open(f'{errors}.stdout', 'wb').close()  # so that `output` finds both
+        context.add_cleanup(context.receiver.kill)
+    assert wait_for_port_bound(UDP_PORT, tcp=False, proc=context.receiver)
+
+    with socket.create_server(('127.0.0.1', SEND_PORT)) as listener:
+        stdin = socket.create_connection(('127.0.0.1', SEND_PORT))
+        context.source_socket, _ = listener.accept()
+    context.add_cleanup(context.source_socket.close)
+    with stdin:
+        context.sender = start(context, 'lidi-send-oneshot', [
+            '--to', '127.0.0.1', '--ports', str(UDP_PORT), *CODING], stdin=stdin.fileno())
+
+
+def transferred(context):
+    """Bytes lidi-receive-oneshot has written: the logger shares its stdout."""
+    return os.path.getsize(f'{context.receiver.output_prefix}.stdout')
+
+
+def oneshot_under_way(context):
+    send_at_rate(context, context.source_socket, numbered_records('oneshot', UNDER_WAY))
+    assert wait_until(lambda: transferred(context) >= UNDER_WAY // 2, 10), output(context.receiver)
+
+
+@given('lidi-receive-oneshot, and lidi-send-oneshot reading from a connection')
+def step_oneshot(context):
+    start_oneshot(context)
+
+
+@given('lidi-receive-oneshot with an abort timeout of {seconds:d} seconds, '
+       'and lidi-send-oneshot reading from a connection')
+def step_oneshot_timeout(context, seconds):
+    start_oneshot(context, ['--abort-timeout', str(seconds)])
+
+
+@given('lidi-receive-oneshot writing to a closed pipe, '
+       'and lidi-send-oneshot reading from a connection')
+def step_oneshot_closed_pipe(context):
+    read_end, write_end = os.pipe()
+    with open(write_end, 'wb') as stdout:
+        start_oneshot(context, stdout=stdout)
+    # Its startup log lines went into the pipe while it still had a reader.
+    threading.Event().wait(0.5)
+    os.close(read_end)
+
+
+@when('that connection is reset during the transfer')
+def step_oneshot_reset(context):
+    oneshot_under_way(context)
+    reset(context.source_socket)
+
+
+@when('lidi-send-oneshot is killed during the transfer')
+def step_oneshot_killed(context):
+    oneshot_under_way(context)
+    context.sender.kill()
+
+
+@when('data is sent through the transfer')
+def step_oneshot_data(context):
+    context.source_socket.sendall(numbered_records('oneshot', UNDER_WAY))
+
+
+def assert_exit_code(context, process, code):
+    try:
+        returncode = process.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        raise AssertionError(f'still running after 10 s\n{output(process)[-3000:]}')
+    assert returncode == code, f'exit code {returncode}\n{output(process)[-3000:]}'
+
+
+@then('lidi-send-oneshot exits with code {code:d}')
+def step_oneshot_send_exit(context, code):
+    assert_exit_code(context, context.sender, code)
+
+
+@then('lidi-receive-oneshot exits with code {code:d} and logged "{message}"')
+def step_oneshot_receive_exit(context, code, message):
+    assert_exit_code(context, context.receiver, code)
+    printed = ''
+    for stream in ('stdout', 'stderr'):
+        # The data written to stdout is in there too.
+        with open(f'{context.receiver.output_prefix}.{stream}', 'rb') as file:
+            printed += file.read().decode(errors='replace')
+    assert message in printed, printed[-3000:]

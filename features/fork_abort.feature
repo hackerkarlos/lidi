@@ -102,3 +102,19 @@ Feature: A consumer can tell an aborted transfer from a complete one
     When a file transfer without its footer reaches it and is then reset
     Then lidi-file-receive reports the reset as an I/O error
     And no file is left behind
+
+  Scenario: lidi-send-oneshot cannot read all of its input
+    Given lidi-receive-oneshot, and lidi-send-oneshot reading from a connection
+    When that connection is reset during the transfer
+    Then lidi-send-oneshot exits with code 1
+    And lidi-receive-oneshot exits with code 1 and logged "aborting transfer"
+
+  Scenario: lidi-receive-oneshot gives up on a sender that was killed
+    Given lidi-receive-oneshot with an abort timeout of 3 seconds, and lidi-send-oneshot reading from a connection
+    When lidi-send-oneshot is killed during the transfer
+    Then lidi-receive-oneshot exits with code 1 and logged "receive timeout"
+
+  Scenario: lidi-receive-oneshot cannot write its output
+    Given lidi-receive-oneshot writing to a closed pipe, and lidi-send-oneshot reading from a connection
+    When data is sent through the transfer
+    Then lidi-receive-oneshot exits with code 1 and logged "Broken pipe"

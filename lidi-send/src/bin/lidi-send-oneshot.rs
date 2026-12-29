@@ -3,6 +3,19 @@ use lidi_protocol as protocol;
 use lidi_send as send;
 use std::{io, process, sync, thread};
 
+/// Set when stdin cannot be read: the sender only logs it and tells the receiver to abort.
+static INPUT_FAILED: sync::atomic::AtomicBool = sync::atomic::AtomicBool::new(false);
+
+struct Input(io::Stdin);
+
+impl io::Read for Input {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.0
+            .read(buf)
+            .inspect_err(|_| INPUT_FAILED.store(true, sync::atomic::Ordering::Relaxed))
+    }
+}
+
 fn main() {
     let config = match lidi_command_utils::command_arguments(
         lidi_command_utils::Role::Send,
@@ -57,9 +70,11 @@ fn main() {
 
         let endpoint_options = config::EndpointOptions::default();
 
-        let err = if let Err(e) =
-            sender.new_client(protocol::EndpointId::new(0), endpoint_options, io::stdin())
-        {
+        let err = if let Err(e) = sender.new_client(
+            protocol::EndpointId::new(0),
+            endpoint_options,
+            Input(io::stdin()),
+        ) {
             log::error!("failed to send Unix client to connect queue: {e}");
             Some(1)
         } else {
@@ -74,4 +89,9 @@ fn main() {
             process::exit(err);
         }
     });
+
+    // The workers have ended, so the abort block, if any, is sent.
+    if INPUT_FAILED.load(sync::atomic::Ordering::Relaxed) {
+        process::exit(1);
+    }
 }
