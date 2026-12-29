@@ -57,21 +57,18 @@ where
 }
 
 // Updates `*session_id` and notifies reblock whenever a datagram's session id doesn't match the
-// one currently tracked (which also covers the very first datagram, since `session_id` starts
-// at 0 and real session ids never are).
+// one currently tracked, which also covers the very first datagram. Every `u16`, 0 included, is
+// a session id the sender can draw.
 fn track_session(
-    session_id: &mut protocol::SessionId,
+    session_id: &mut Option<protocol::SessionId>,
     datagram_session_id: protocol::SessionId,
     to_reblock: &crossbeam_channel::Sender<reblock::Message>,
 ) -> Result<(), crate::Error> {
-    if *session_id == 0 {
-        *session_id = datagram_session_id;
-        log::debug!("session is {session_id:x}");
-        to_reblock.send(reblock::Message::NewSession(*session_id))?;
-    } else if datagram_session_id != *session_id {
-        *session_id = datagram_session_id;
-        log::debug!("new session is {session_id:x}");
-        to_reblock.send(reblock::Message::NewSession(*session_id))?;
+    if *session_id != Some(datagram_session_id) {
+        let new = if session_id.is_some() { "new " } else { "" };
+        *session_id = Some(datagram_session_id);
+        log::debug!("{new}session is {datagram_session_id:x}");
+        to_reblock.send(reblock::Message::NewSession(datagram_session_id))?;
     }
     Ok(())
 }
@@ -172,7 +169,7 @@ where
         log::warn!("Please review the kernel parameters using sysctl");
     }
 
-    let mut session_id = 0;
+    let mut session_id = None;
 
     let mut udp = socket::Receive::new(socket, receiver.config.mtu, receiver.config.mode)?;
 
@@ -227,5 +224,39 @@ where
                 to_reblock.send(reblock::Message::Packets(packets))?;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The sessions reblock is told about when datagrams of `sessions` arrive one by one.
+    fn new_sessions(sessions: &[protocol::SessionId]) -> Vec<protocol::SessionId> {
+        let (to_reblock, for_reblock) = crossbeam_channel::unbounded();
+        let mut session_id = None;
+        for &datagram_session_id in sessions {
+            let tracked = track_session(&mut session_id, datagram_session_id, &to_reblock);
+            assert!(tracked.is_ok());
+        }
+        for_reblock
+            .try_iter()
+            .filter_map(|message| {
+                let reblock::Message::NewSession(session_id) = message else {
+                    return None;
+                };
+                Some(session_id)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn session_0_is_announced_once() {
+        assert_eq!(new_sessions(&[0, 0, 0]), [0]);
+    }
+
+    #[test]
+    fn every_change_of_session_is_announced() {
+        assert_eq!(new_sessions(&[7, 7, 0, 0, 7]), [7, 0, 7]);
     }
 }
