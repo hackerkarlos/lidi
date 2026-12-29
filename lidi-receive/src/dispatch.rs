@@ -166,15 +166,6 @@ where
                         receiver.failed_transfers.insert(client_id);
                     }
                     Some(endpoint_id) => {
-                        // Entries are cleared with their session, and only this thread adds
-                        // them: this is a repeated start of a running transfer.
-                        if receiver.active_transfers.contains_key(&client_id) {
-                            log::warn!(
-                                "client {client_id:x}: already active, ignoring its start block"
-                            );
-                            continue;
-                        }
-
                         let (client_sendq, client_recvq) =
                             pending_start.remove(&client_id).unwrap_or_else(|| {
                                 if 0 < receiver.config.client_queue_size {
@@ -190,13 +181,21 @@ where
                             .set(pending_start.len() as f64);
 
                         transfer_number += 1;
-                        receiver.active_transfers.insert(
-                            client_id,
-                            ActiveTransfer {
-                                number: transfer_number,
-                                sendq: client_sendq,
-                            },
-                        );
+                        let transfer = ActiveTransfer {
+                            number: transfer_number,
+                            sendq: client_sendq,
+                        };
+                        // An active one lost its end, and the client ids have come round.
+                        // Dropping its queue fails it.
+                        if receiver
+                            .active_transfers
+                            .insert(client_id, transfer)
+                            .is_some()
+                        {
+                            log::warn!(
+                                "client {client_id:x}: new transfer, giving up the one still active"
+                            );
+                        }
 
                         receiver.to_clients.send((
                             endpoint_id,

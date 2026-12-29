@@ -1,7 +1,7 @@
 """Steps for fork_workers.feature.
 
-  source --TCP 4000--> lidi-send --UDP 5000--> [UdpRecorder --UDP 6000-->] lidi-receive
-         --TCP 6000--> consumer
+  source --TCP 4000, 4001--> lidi-send --UDP 5000--> [Renumbers --UDP 6000-->] lidi-receive
+         --TCP 6000, 6001--> consumers
 """
 
 import socket
@@ -21,15 +21,21 @@ from features.steps.fork_abort import (
     start_consumer,
 )
 from features.steps.fork_block_loss import numbered_records, wait_until
-from features.steps.fork_exit_codes import UDP_PORT
+from features.steps.fork_exit_codes import SEND_PORT, SINK_PORT, UDP_PORT
 from features.steps.fork_metrics import (
     metric,
     start_metered_receiver,
     start_metered_sender,
 )
-from features.steps.fork_udp_dropper import HEADER, UdpDropper
+from features.steps.fork_udp_dropper import (
+    BLOCK_HEADER,
+    BLOCK_TYPES,
+    HEADER,
+    RawSink,
+    UdpDropper,
+)
 
-RECORDED_PORT = 6000  # UDP: where lidi-receive listens behind the recorder
+BEHIND_LINK_PORT = 6000  # UDP: where lidi-receive listens behind the link
 SETTLE = 10
 FIRST_SIZE = 8_000_000  # far more than the socket buffers on the way to a consumer hold
 SECOND_SIZE = 2_000_000
@@ -124,58 +130,79 @@ def step_second_whole(context):
         f'{logs(context)}')
 
 
-class UdpRecorder(UdpDropper):
-    """Forwards every datagram and keeps it."""
+class Renumbers(UdpDropper):
+    """Forwards the datagrams, except those of the End block of client 0, and gives the blocks
+    of client 1 the client number 0, in their first packet. The repair packets still carry the
+    old one, but nothing is lost, so lidi-receive does not use them."""
 
     def __init__(self, listen_port, forward_port):
         super().__init__(listen_port, forward_port, lambda block_id, index: False)
-        self.datagrams = []
+        self.client = self.kind = None
+        self.end_lost = threading.Event()
 
     def _handle(self, datagram):
-        self.datagrams.append(datagram)
-        super()._handle(datagram)
+        _, _, symbol = HEADER.unpack_from(datagram)
+        symbol = int.from_bytes(symbol, 'big')
+        if symbol == 0:  # sent first, and starts with the block header
+            self.client, _, kind = BLOCK_HEADER.unpack_from(datagram, HEADER.size)
+            self.kind = BLOCK_TYPES[kind]
+        if (self.client, self.kind) == (0, 'end'):
+            self.end_lost.set()
+            return
+        if (self.client, symbol) == (1, 0):
+            datagram = datagram[:HEADER.size] + bytes(2) + datagram[HEADER.size + 2:]
+        self._socket.sendto(datagram, self._forward_to)
 
 
-@given('a metered diode that records its packets')
-def step_recording_diode(context):
+@given('a metered diode with two endpoints, whose link loses the end of client 0 and '
+       'renumbers client 1 to 0')
+def step_renumbering_diode(context):
     start_consumer(context)
-    context.recorder = UdpRecorder(UDP_PORT, RECORDED_PORT)
-    context.recorder.start()
-    context.add_cleanup(context.recorder.stop)
-    start_metered_receiver(context, port=RECORDED_PORT)
-    start_metered_sender(context)
+    context.second_sink = RawSink(SINK_PORT + 1)
+    context.second_sink.start()
+    context.add_cleanup(context.second_sink.stop)
+    context.link = Renumbers(UDP_PORT, BEHIND_LINK_PORT)
+    context.link.start()
+    context.add_cleanup(context.link.stop)
+    start_metered_receiver(context, ['--to', f'tcp:127.0.0.1:{SINK_PORT + 1}'],
+                           port=BEHIND_LINK_PORT)
+    start_metered_sender(context, endpoints=2)
 
 
-@when('a source connects and its transfer starts')
-def step_connect(context):
-    context.source_socket = connect_source(context)
-    assert wait_until(lambda: context.sink.snapshot(), SETTLE), logs(context)
+def send_to(port, data):
+    with socket.create_connection(('127.0.0.1', port), timeout=10) as source:
+        source.sendall(data)
 
 
-@when('the start block arrives again after the reset timeout')
-def step_replay(context):
-    # Only after that silence does lidi-receive take an old block number again.
+@when('the first transfer is sent to the first endpoint and its end is lost')
+def step_first_without_end(context):
+    context.first = numbered_records('first', 100_000)
+    send_to(SEND_PORT, context.first)
+    assert context.link.end_lost.wait(SETTLE), logs(context)
+    assert wait_until(lambda: received(context) > 0, SETTLE), logs(context)
+    # After this silence lidi-receive no longer waits for the block numbers of the lost one.
     time.sleep(RESET_TIMEOUT + 1)
-    start_block = [d for d in context.recorder.datagrams if HEADER.unpack_from(d)[1] == 0]
-    assert start_block and len(start_block) == len(context.recorder.datagrams), (
-        'more than the start block was sent')
-    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as link:
-        for datagram in start_block:
-            link.sendto(datagram, ('127.0.0.1', RECORDED_PORT))
-    time.sleep(1)
 
 
-@when('the source sends {size:d} bytes and closes')
-def step_send_and_close(context, size):
-    context.data = numbered_records('once', size)
-    send_at_rate(context, context.source_socket, context.data)
-    context.source_socket.close()
+@when('a second transfer is sent to the second endpoint')
+def step_second_endpoint(context):
+    # Far more blocks than the first one had, so among them the number it still waits for.
+    context.data = numbered_records('second', 1_000_000)
+    send_to(SEND_PORT + 1, context.data)
 
 
-@then('the only consumer connection gets the whole transfer')
-def step_only_connection(context):
-    assert wait_until(lambda: all(c.close_kind for c in context.sink.snapshot()), SETTLE), (
-        logs(context))
-    got = [(len(c.data), c.close_kind) for c in context.sink.snapshot()]
-    assert got == [(len(context.data), 'eof')], f'{got}\n{logs(context)}'
-    assert context.sink.snapshot()[0].data == context.data, logs(context)
+@then('the second consumer gets exactly the second transfer')
+def step_second_exact(context):
+    assert wait_until(lambda: context.second_sink.results, SETTLE), (
+        f'no second connection; first: {received(context)} bytes\n{logs(context)}')
+    assert context.second_sink.results == [(context.data, 'eof')], (
+        f'{[(len(d), k) for d, k in context.second_sink.results]}\n{logs(context)}')
+
+
+@then('the first consumer sees a reset and nothing of the second transfer')
+def step_first_reset(context):
+    assert wait_until(lambda: context.sink.results, SETTLE), logs(context)
+    [(data, kind)] = context.sink.results
+    assert kind == 'reset' and context.first.startswith(data), (
+        f'{len(data)} bytes, {kind}, of the second transfer: {b"second record" in data}\n'
+        f'{logs(context)}')

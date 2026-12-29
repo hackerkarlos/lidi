@@ -21,14 +21,6 @@ where
             // A configuration error that must show: a transfer started and aborted.
             #[cfg(feature = "prometheus")]
             drop(fork_metrics::Transfer::start(fork_metrics::RECEIVE));
-            // Else its entry would stay, and make a later start block look repeated.
-            release(
-                &receiver.active_transfers,
-                &receiver.failed_transfers,
-                client_id,
-                transfer_number,
-                true,
-            );
             continue;
         };
 

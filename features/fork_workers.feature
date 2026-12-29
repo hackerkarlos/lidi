@@ -20,11 +20,13 @@ Feature: A receiver worker cleans up only its own transfer
       | with a failure   | closes its connection |
       | without a failure | reads again          |
 
-  Scenario: A start block that arrives twice starts one transfer
-    Given a metered diode that records its packets
-    When a source connects and its transfer starts
-    And the start block arrives again after the reset timeout
-    And the source sends 1000000 bytes and closes
-    Then the only consumer connection gets the whole transfer
-    And the receiver counts 1 started, 1 finished, 0 aborted and 0 active
-    And lidi-receive logged "already active, ignoring its start block"
+  # The client number is a 16 bit one, reused after 65536 transfers. Here the link renumbers
+  # the second client to 0 to get there at once.
+  Scenario: A new transfer takes the client number of one whose end was lost
+    Given a metered diode with two endpoints, whose link loses the end of client 0 and renumbers client 1 to 0
+    When the first transfer is sent to the first endpoint and its end is lost
+    Then the receiver counts 1 started, 0 finished, 0 aborted and 1 active
+    When a second transfer is sent to the second endpoint
+    Then the second consumer gets exactly the second transfer
+    And the first consumer sees a reset and nothing of the second transfer
+    And the receiver counts 2 started, 1 finished, 1 aborted and 0 active
