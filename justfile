@@ -53,11 +53,12 @@ clippy:
 bench:
     cargo bench --all-features
 
-test:
-    behave --tags=~fail features/*.feature
+# Without arguments: every feature file. Else the arguments are given to behave.
+[positional-arguments]
+test *args:
+    if [ $# -eq 0 ]; then set -- features/*.feature; fi; behave --tags=~fail "$@"
 
-# Runs the tests in Docker: the full suite without arguments, else
-# `behave --tags=~fail <args>` (see ci/test-docker.sh).
+# Runs `just test <args>` in Docker (see ci/test-docker.sh).
 [positional-arguments]
 test-docker *args:
     ci/test-docker.sh "$@"

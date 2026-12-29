@@ -2,21 +2,31 @@
 # Run the behave tests in Docker.
 #
 #   ci/test-docker.sh                  the full suite, one container per feature file
-#   ci/test-docker.sh [behave args]    behave --tags=~fail <behave args>, in one container
+#   ci/test-docker.sh [behave args]    `just test <behave args>`, in one container
 #
-# TEST_DOCKER_SHARDS (default 4) is the number of containers running at a time. Each has
-# its own network, process list and /dev/shm, because scenarios use fixed ports and paths.
-# The logs of a full run are in target/test-docker/.
+# TEST_DOCKER_SHARDS (1 to 4; 4 when unset or empty) is the number of containers running at
+# a time. Each has its own network, process list and /dev/shm, because scenarios use fixed
+# ports and paths. A full run writes its logs to a new directory in target/test-docker/ and
+# keeps those of the last 10 runs.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 SHARDS=${TEST_DOCKER_SHARDS:-4}
-LOGS=target/test-docker
+case $SHARDS in
+    [1-4]) ;;
+    *)
+        echo "TEST_DOCKER_SHARDS must be an integer from 1 to 4, not '$SHARDS'" >&2
+        exit 2
+        ;;
+esac
+
+LOGS_ROOT=target/test-docker
+KEEP_RUNS=10
 
 # Named after the checkout: cargo trusts file times, so two checkouts must not share a target.
 ID=lidi-test-$(pwd -P | cksum | cut -d' ' -f1)
 RUN_LABEL=lidi-test-run=$ID-$$
-export ID RUN_LABEL LOGS
+export ID RUN_LABEL
 
 in_container() {
     docker run --rm --init --label "$RUN_LABEL" --cap-add NET_ADMIN --shm-size 2g \
@@ -26,18 +36,40 @@ in_container() {
         "$ID" "$@"
 }
 
+# The tests to select are defined in one place, the `test` recipe.
+just_test() {
+    in_container just test "$@"
+}
+
 run_shard() {
     local name start=$SECONDS rc=0
     name=$(basename "$1" .feature)
-    in_container behave --tags=~fail "$1" >"$LOGS/$name.log" 2>&1 || rc=$?
+    just_test "$1" >"$LOGS/$name.log" 2>&1 || rc=$?
     echo "$rc $((SECONDS - start))" >"$LOGS/$name.result"
 }
-export -f in_container run_shard
+export -f in_container just_test run_shard
 
-# Total of behave's "N scenarios passed, N failed, ..." line, 0 without such a line.
+# count_scenarios <status> <log>: the number for one status in behave's summary line
+# "N scenarios passed, N failed, N skipped, N untested", 0 when it is not there.
 count_scenarios() {
-    awk '/^[0-9]+ scenarios? / { n = 0; gsub(/[^0-9]+/, " "); for (i = 1; i <= NF; i++) n += $i }
-         END { print n + 0 }' "$1"
+    awk -v status="$1" '
+        /^[0-9]+ scenarios? passed/ {
+            n = 0
+            sub(/ scenarios?/, "")
+            parts = split($0, part, ", ")
+            for (i = 1; i <= parts; i++) {
+                split(part[i], word, " ")
+                if (word[2] == status) n = word[1]
+            }
+        }
+        END { print n + 0 }' "$2"
+}
+
+# Run directories sort by their start time.
+remove_old_logs() {
+    local runs=("$LOGS_ROOT"/*/)
+    local excess=$((${#runs[@]} - KEEP_RUNS))
+    [ "$excess" -le 0 ] || rm -rf "${runs[@]:0:excess}"
 }
 
 remove_containers() {
@@ -60,27 +92,32 @@ in_container bash -euc '
     just release_no_mimalloc'
 
 if [ $# -gt 0 ]; then
-    in_container behave --tags=~fail "$@"
+    just_test "$@"
     exit
 fi
 
-rm -rf "$LOGS"
-mkdir -p "$LOGS"
-in_container behave --dry-run --tags=~fail --format null features >"$LOGS/dry-run.txt" 2>&1
-expected=$(count_scenarios "$LOGS/dry-run.txt")
+mkdir -p "$LOGS_ROOT"
+LOGS=$(mktemp -d "$LOGS_ROOT/$(date +%Y%m%d-%H%M%S)-XXXXXX")
+export LOGS
+echo "logs: $PWD/$LOGS"
+remove_old_logs
+
+# A dry run leaves every selected scenario "untested".
+just_test --dry-run --format null features >"$LOGS/dry-run.txt" 2>&1
+expected=$(count_scenarios untested "$LOGS/dry-run.txt")
 
 # Largest file first, so that a long one does not start last.
 # shellcheck disable=SC2011,SC2012  # feature files have plain names
 ls -S features/*.feature | xargs -P "$SHARDS" -I{} bash -c 'run_shard "$1"' _ {}
 
 failed=0
-total=0
+passed=0
 for feature in features/*.feature; do
     name=$(basename "$feature" .feature)
     read -r rc seconds <"$LOGS/$name.result"
-    count=$(count_scenarios "$LOGS/$name.log")
-    total=$((total + count))
+    passed=$((passed + $(count_scenarios passed "$LOGS/$name.log")))
     status=ok
+    [ "$(count_scenarios skipped "$LOGS/$name.log")" -eq 0 ] || status=SKIPS
     if [ "$rc" -ne 0 ]; then
         status=FAILED
         failed=$((failed + 1))
@@ -90,5 +127,6 @@ for feature in features/*.feature; do
         "$(grep -E '^[0-9]+ scenarios? ' "$LOGS/$name.log" || echo 'no summary')"
 done
 
-echo "$total of $expected scenarios accounted for, $failed feature files failed"
-[ "$failed" -eq 0 ] && [ "$expected" -gt 0 ] && [ "$total" -eq "$expected" ]
+# A skipped scenario did not pass, so it fails the run too.
+echo "$passed of $expected selected scenarios passed, $failed feature files failed"
+[ "$failed" -eq 0 ] && [ "$expected" -gt 0 ] && [ "$passed" -eq "$expected" ]
