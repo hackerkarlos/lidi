@@ -163,6 +163,9 @@ where
 
     let mut session_id = None;
 
+    #[cfg(feature = "prometheus")]
+    let packets_total = fork_metrics::packets_total(fork_metrics::RECEIVE);
+
     let mut udp = socket::Receive::new(socket, receiver.config.mtu, receiver.config.mode)?;
 
     loop {
@@ -172,7 +175,7 @@ where
                 #[cfg(feature = "prometheus")]
                 metrics::counter!("lidi_receive_udp_packets").increment(1);
                 #[cfg(feature = "prometheus")]
-                fork_metrics::add_packets(fork_metrics::RECEIVE, 1);
+                packets_total.increment(1);
 
                 let Some((datagram_session_id, packet)) = receiver.raptorq.parse_datagram(datagram)
                 else {
@@ -201,7 +204,7 @@ where
                 #[cfg(feature = "prometheus")]
                 metrics::counter!("lidi_receive_udp_packets").increment(nb_msg as u64);
                 #[cfg(feature = "prometheus")]
-                fork_metrics::add_packets(fork_metrics::RECEIVE, nb_msg as u64);
+                packets_total.increment(nb_msg as u64);
 
                 let (batch_session_id, packets) = parse_batch(receiver, &udp, nb_msg);
 

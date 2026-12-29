@@ -68,6 +68,9 @@ pub fn start<C>(
     let mut datagrams =
         vec![vec![0u8; sender.config.mtu as usize]; sender.raptorq.nb_packets() as usize];
 
+    #[cfg(feature = "prometheus")]
+    let packets_total = fork_metrics::packets_total(fork_metrics::SEND);
+
     loop {
         let Some(packets) = for_udp.recv()? else {
             return Ok(());
@@ -102,7 +105,7 @@ pub fn start<C>(
             #[cfg(feature = "prometheus")]
             metrics::counter!("lidi_send_udp_packets").increment(nb_packets as u64);
             #[cfg(feature = "prometheus")]
-            fork_metrics::add_packets(fork_metrics::SEND, nb_packets as u64);
+            packets_total.increment(nb_packets as u64);
         }
     }
 }

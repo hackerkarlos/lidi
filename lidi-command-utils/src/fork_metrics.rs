@@ -72,8 +72,8 @@ pub fn register(role: &'static str, block_bytes: u32, repair_pct: u8, mtu: u16) 
     series!(role, counter, "lidi_transfers_total", "result" => "finished").increment(0);
     series!(role, counter, "lidi_transfers_total", "result" => "aborted").increment(0);
     series!(role, gauge, "lidi_active_transfers").set(0.0);
-    add_bytes(role, 0);
-    add_packets(role, 0);
+    bytes_total(role).increment(0);
+    packets_total(role).increment(0);
 
     metrics::gauge!(
         "lidi_info",
@@ -156,14 +156,17 @@ impl Drop for Transfer {
     }
 }
 
-/// Counts payload bytes: accepted from the source, or written to the consumer.
-pub fn add_bytes(role: &'static str, bytes: u64) {
-    series!(role, counter, "lidi_bytes_total").increment(bytes);
+// Looking a counter up locks a part of the recorder's registry: callers that count as data flows
+// keep the handle.
+
+/// The payload byte counter of `role`: bytes accepted from sources, or written to consumers.
+pub fn bytes_total(role: &'static str) -> metrics::Counter {
+    series!(role, counter, "lidi_bytes_total")
 }
 
-/// Counts UDP datagrams sent, or received.
-pub fn add_packets(role: &'static str, packets: u64) {
-    series!(role, counter, "lidi_packets_total").increment(packets);
+/// The UDP datagram counter of `role`: datagrams sent, or received.
+pub fn packets_total(role: &'static str) -> metrics::Counter {
+    series!(role, counter, "lidi_packets_total")
 }
 
 /// Records that a heartbeat arrived now.

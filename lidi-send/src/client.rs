@@ -34,6 +34,8 @@ where
     let mut buffer = vec![0; protocol::Block::max_data_len(&sender.raptorq)];
     let mut cursor = 0;
     let mut transmitted = 0;
+    #[cfg(feature = "prometheus")]
+    let bytes_total = fork_metrics::bytes_total(fork_metrics::SEND);
 
     #[cfg(feature = "hash")]
     let mut hasher = if endpoint_options.hash {
@@ -82,7 +84,7 @@ where
 
         transmitted += cursor;
         #[cfg(feature = "prometheus")]
-        fork_metrics::add_bytes(fork_metrics::SEND, cursor as u64);
+        bytes_total.increment(cursor as u64);
         cursor = 0;
 
         if 0 == read {

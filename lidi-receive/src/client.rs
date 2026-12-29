@@ -64,6 +64,9 @@ fn forward(
         .reset_on_close(true)
         .map_err(|e| crate::Error::Internal(format!("failed to enable reset on close: {e}")))?;
 
+    #[cfg(feature = "prometheus")]
+    let bytes_total = fork_metrics::bytes_total(fork_metrics::RECEIVE);
+
     loop {
         let block = for_client.recv()?;
 
@@ -73,7 +76,7 @@ fn forward(
             protocol::BlockType::Data => {
                 client.write_all(payload)?;
                 #[cfg(feature = "prometheus")]
-                fork_metrics::add_bytes(fork_metrics::RECEIVE, payload.len() as u64);
+                bytes_total.increment(payload.len() as u64);
                 if flush {
                     client.flush()?;
                 }
@@ -81,7 +84,7 @@ fn forward(
             protocol::BlockType::End => {
                 client.write_all(payload)?;
                 #[cfg(feature = "prometheus")]
-                fork_metrics::add_bytes(fork_metrics::RECEIVE, payload.len() as u64);
+                bytes_total.increment(payload.len() as u64);
                 client.flush()?;
                 // The transfer is complete in the kernel: from here on, the process dying must
                 // not discard what is still queued there.

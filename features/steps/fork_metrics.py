@@ -141,6 +141,20 @@ def step_diode_failing_consumer(context, failure, size):
         start_metered_diode(context, queue, consumer=ClosesFirst)
 
 
+def assert_label_sets(role, series):
+    """The fork's series have exactly these label sets: lidi-mirror adds up every set of a
+    name, so one more would be counted twice."""
+    expected = {key for key in expected_at_start(role) if key[1]}
+    names = {name for name, _ in expected} | {'lidi_last_heartbeat_unix_seconds'}
+    found = {key for key in series if key[0] in names}
+
+    def listed(keys):
+        return sorted((name, sorted(labels)) for name, labels in keys)
+
+    assert found == expected, (
+        f'{role}: extra {listed(found - expected)}, missing {listed(expected - found)}')
+
+
 def first_page(role, process):
     deadline = time.monotonic() + SETTLE
     while True:
@@ -173,6 +187,8 @@ def step_all_zero(context):
             elif expected is not None and page[key] != expected:
                 problems.append(f'{role}: {key[0]} is {page[key]}, not {expected}')
     assert not problems, '\n'.join(problems)
+    for role, page in context.pages.items():
+        assert_label_sets(role, page)
 
 
 @then('lidi_uptime_seconds reaches {seconds:d} on both sides')
@@ -260,6 +276,8 @@ def step_packets(context):
             and now['send'] == now['receive']
 
     assert wait_until(agree, SETTLE), f'(lidi_packets_total, udp_packets): {counts()}'
+    for role in METRICS_PORTS:
+        assert_label_sets(role, scrape(role))
 
 
 @given('a metered diode with a consumer that does not read, and a queue of {size:d} blocks')
