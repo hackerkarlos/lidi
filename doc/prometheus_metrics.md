@@ -38,7 +38,7 @@ metrics.
 | `lidi_transfers_total{result="aborted"}` | counter | The source could not be read, or the transfer not passed on | Every other end of a started transfer |
 | `lidi_active_transfers` | gauge | Started and neither finished nor aborted | The same |
 | `lidi_bytes_total` | counter | Payload bytes read from sources and passed on, counted a block at a time | Payload bytes written to consumers |
-| `lidi_packets_total` | counter | UDP datagrams sent, heartbeats included; failed sends are not (equals `lidi_send_udp_packets`) | UDP datagrams received, heartbeats and malformed ones included (equals `lidi_receive_udp_packets`) |
+| `lidi_packets_total` | counter | UDP datagrams sent, heartbeats included; failed sends are not (equals `lidi_send_udp_packets`). Each datagram that fails counts in `lidi_error_udp_packets`; the others of its block are still sent | UDP datagrams received, heartbeats and malformed ones included (equals `lidi_receive_udp_packets`) |
 | `lidi_last_heartbeat_unix_seconds` | gauge | Not exposed | Unix time, with a fraction, at which the last heartbeat arrived; 0 until the first |
 | `lidi_uptime_seconds` | gauge | Whole seconds since start, updated every second | The same |
 | `lidi_info{version,block_bytes,repair_pct,mtu}` | gauge | Always 1. The labels are the version and the configured (not the rounded down, effective) block size, repair percentage and MTU | The same |

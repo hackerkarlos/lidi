@@ -97,15 +97,18 @@ pub fn start<C>(
         })
         .collect::<Vec<_>>();
 
-        if let Err(e) = udp.send(&mut to_send) {
-            log::error!("failed to send UDP packet: {e}");
-            #[cfg(feature = "prometheus")]
-            metrics::counter!("lidi_error_udp_packets").increment(nb_packets as u64);
-        } else {
-            #[cfg(feature = "prometheus")]
-            metrics::counter!("lidi_send_udp_packets").increment(nb_packets as u64);
-            #[cfg(feature = "prometheus")]
-            packets_total.increment(nb_packets as u64);
+        let sent = udp.send(&mut to_send);
+        // The datagrams that could be sent are on the wire whatever became of the others.
+        let failed = nb_packets - sent.datagrams;
+
+        if let Some(e) = sent.error {
+            log::error!("failed to send {failed} of {nb_packets} UDP packets: {e}");
+        }
+        #[cfg(feature = "prometheus")]
+        {
+            metrics::counter!("lidi_error_udp_packets").increment(failed as u64);
+            metrics::counter!("lidi_send_udp_packets").increment(sent.datagrams as u64);
+            packets_total.increment(sent.datagrams as u64);
         }
     }
 }
