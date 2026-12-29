@@ -54,3 +54,39 @@ Feature: Malformed datagrams and blocks do not stop the receiver
       | mode   |
       | native |
       | mmsg   |
+
+  # A receiver with smaller blocks could take the larger blocks' source packets for repair
+  # packets. With one block more or less, only one packet of each block shows the difference.
+  Scenario Outline: A small file sent with blocks of <send> bytes and packet loss, in <mode> mode
+    Given a receiver behind a dropper in <mode> mode, with a block size of <receive>
+    And a sender with a block size of <send> and 20 percent of repair
+    When a client sends 10 kB and source packet 3 of its last block is lost
+    Then the consumer gets no wrong byte of the file
+    And lidi_receive_blocks_decode_failed is at least 1
+    And the receiver reports the block size difference
+    And lidi-receive is still running
+
+    Examples:
+      | mode   | receive | send  |
+      | native | 20000   | 40000 |
+      | mmsg   | 20000   | 40000 |
+      | native | 20000   | 21000 |
+      | mmsg   | 20000   | 21000 |
+      | native | 20000   | 18000 |
+      | mmsg   | 20000   | 18000 |
+      | native | 40000   | 20000 |
+      | mmsg   | 40000   | 20000 |
+
+  Scenario Outline: A repair of <receive> and <send> percent still works, in <mode> mode
+    Given a receiver alone in <mode> mode, with a repair of <receive> percent
+    And a sender with a repair of <send> percent
+    When a client sends 10 MB with that repair
+    Then the consumer receives data identical to the source
+    And lidi-receive is still running
+
+    Examples:
+      | mode   | receive | send |
+      | native | 5       | 30   |
+      | mmsg   | 5       | 30   |
+      | native | 30      | 5    |
+      | mmsg   | 30      | 5    |

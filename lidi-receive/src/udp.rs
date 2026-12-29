@@ -1,44 +1,28 @@
 //! Worker that actually receives packets from the UDP diode link
 
-use crate::{ClientLifecycle, reblock, socket};
+use crate::{ClientLifecycle, reblock, socket, throttle::Throttle};
 use lidi_protocol as protocol;
 use std::{
     io,
     net::{self, ToSocketAddrs},
-    sync, time,
+    sync,
 };
 
 // Counts datagrams that do not have this configuration's size, which are dropped, and warns
-// about them at most once per second. Only those datagrams take the lock.
-#[derive(Default)]
-pub struct Malformed {
-    unreported: u64,
-    last_warning: Option<time::Instant>,
-}
+// about them at most once per second.
+fn record_malformed(
+    throttle: &sync::Mutex<Throttle>,
+    count: u64,
+    last_len: usize,
+    expected: usize,
+) {
+    #[cfg(feature = "prometheus")]
+    metrics::counter!("lidi_receive_packets_malformed").increment(count);
 
-impl Malformed {
-    const WARNING_INTERVAL: time::Duration = time::Duration::from_secs(1);
-
-    fn record(malformed: &sync::Mutex<Self>, count: u64, last_len: usize, expected: usize) {
-        #[cfg(feature = "prometheus")]
-        metrics::counter!("lidi_receive_packets_malformed").increment(count);
-
-        // Nothing can panic while the lock is held, and the counts stay usable if it did.
-        let mut malformed = malformed
-            .lock()
-            .unwrap_or_else(sync::PoisonError::into_inner);
-        malformed.unreported += count;
-        if malformed
-            .last_warning
-            .is_none_or(|at| at.elapsed() >= Self::WARNING_INTERVAL)
-        {
-            log::warn!(
-                "dropped {} malformed datagram(s), the last one of {last_len} bytes instead of {expected}",
-                malformed.unreported
-            );
-            malformed.unreported = 0;
-            malformed.last_warning = Some(time::Instant::now());
-        }
+    if let Some(unreported) = Throttle::add(throttle, count) {
+        log::warn!(
+            "dropped {unreported} malformed datagram(s), the last one of {last_len} bytes instead of {expected}"
+        );
     }
 }
 
@@ -102,7 +86,7 @@ where
     }));
 
     if 0 < nb_malformed {
-        Malformed::record(
+        record_malformed(
             &receiver.malformed,
             nb_malformed,
             malformed_len,
@@ -182,7 +166,7 @@ where
 
                 let Some((datagram_session_id, packet)) = receiver.raptorq.parse_datagram(datagram)
                 else {
-                    Malformed::record(
+                    record_malformed(
                         &receiver.malformed,
                         1,
                         datagram.len(),

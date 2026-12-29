@@ -45,6 +45,8 @@ pub enum Error {
     Io(io::Error),
     /// A block carried an unknown or missing block-type byte.
     InvalidBlockType(Option<u8>),
+    /// A packet's symbol id shows that its block was encoded with another block size or MTU.
+    OtherBlockSize,
     /// A block referenced an endpoint that is not configured.
     InvalidEndpoint(EndpointId),
     /// The requested repair percentage is 100 or more (must be strictly lower).
@@ -63,6 +65,7 @@ impl fmt::Display for Error {
             Self::InvalidBlockLength(len) => write!(fmt, "invalid block length: {len} bytes"),
             Self::Io(e) => write!(fmt, "I/O error: {e}"),
             Self::InvalidBlockType(b) => write!(fmt, "invalid block type: {b:?}"),
+            Self::OtherBlockSize => write!(fmt, "block encoded with another block size or MTU"),
             Self::InvalidEndpoint(e) => write!(fmt, "invalid endpoint: {e}"),
             Self::InvalidRepairPercentage(r) => write!(fmt, "invalid repair percentage: {r}"),
             Self::SymbolCountTooLarge(s) => write!(fmt, "symbol count too large: {s}"),
@@ -231,23 +234,49 @@ impl RaptorQ {
         ))
     }
 
+    /// Whether `packet` was encoded with another block size or MTU than this configuration's.
+    ///
+    /// With `K` source symbols of `S` bytes, [`RaptorQ::encode`] numbers the source packets
+    /// from 0 to `K - 1` and the repair packets from `K + S` on, whatever the repair
+    /// percentage. An id in between comes from a sender with more source symbols, whose source
+    /// packets reach it, or with fewer, whose repair packets start in it.
+    #[must_use]
+    pub fn is_from_other_block_size(&self, packet: &raptorq::EncodingPacket) -> bool {
+        let symbol_size = u32::from(self.config.symbol_size());
+        (self.symbol_count..self.symbol_count + symbol_size)
+            .contains(&packet.payload_id().encoding_symbol_id())
+    }
+
     /// Attempts to reconstruct the source data of block `block_id` from the received `packets`.
     /// Accepting any `IntoIterator` (instead of requiring an owned `Vec`) lets callers pass a
     /// `Vec::drain(..)` so they can recycle the emptied `Vec`'s allocation once decoding is done.
     ///
-    /// Returns `None` if not enough packets were received to decode the block.
-    #[must_use]
+    /// Returns `Ok(None)` if not enough packets were received to decode the block.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` ([`Error::OtherBlockSize`]) if one of the packets
+    /// [`is from another block size`](RaptorQ::is_from_other_block_size): decoding the block
+    /// could then give wrong data.
     pub fn decode(
         &self,
         block_id: u8,
         packets: impl IntoIterator<Item = raptorq::EncodingPacket>,
-    ) -> Option<Vec<u8>> {
+    ) -> Result<Option<Vec<u8>>, Error> {
         let mut decoder = raptorq::SourceBlockDecoder::new(
             block_id,
             &self.config,
             u64::from(self.transfer_length),
         );
-        decoder.decode(packets)
+        let mut other_block_size = false;
+        // The decoder reads every packet.
+        let data = decoder.decode(packets.into_iter().inspect(|packet| {
+            other_block_size |= self.is_from_other_block_size(packet);
+        }));
+        if other_block_size {
+            return Err(Error::OtherBlockSize);
+        }
+        Ok(data)
     }
 }
 
@@ -655,7 +684,7 @@ mod tests {
                 data[2..6].copy_from_slice(&id.serialize());
                 raptorq.parse_datagram(&data).map(|(_, packet)| packet)
             });
-            if let Some(block) = raptorq.decode(block_id, packets) {
+            if let Ok(Some(block)) = raptorq.decode(block_id, packets) {
                 let _ = Block::deserialize(block).map(|b| b.payload().len());
             }
         }
@@ -672,5 +701,113 @@ mod tests {
                 .unwrap_or_else(|e| panic!("{e}"));
             prop_assert!(raptorq.parse_datagram(&vec![0; usize::from(mtu)]).is_none());
         }
+    }
+
+    // A block of `tx`'s configuration holding `len` bytes of data, as the packets sent for it.
+    fn packets_of(tx: &RaptorQ, payload: &[u8]) -> Vec<raptorq::EncodingPacket> {
+        tx.encode(0, &block_bytes(tx, payload))
+    }
+
+    fn without(
+        packets: Vec<raptorq::EncodingPacket>,
+        lost: usize,
+    ) -> impl Iterator<Item = raptorq::EncodingPacket> {
+        packets
+            .into_iter()
+            .enumerate()
+            .filter_map(move |(i, packet)| (i != lost).then_some(packet))
+    }
+
+    #[test]
+    fn a_block_of_larger_blocks_with_a_lost_packet_is_not_decoded() {
+        let payload = vec![7; 10_000];
+        let packets = packets_of(&raptorq(2 * BLOCK), &payload);
+        let decoded = raptorq(BLOCK).decode(0, without(packets, 3));
+        assert!(matches!(decoded, Err(Error::OtherBlockSize)));
+    }
+
+    #[test]
+    fn a_block_of_smaller_blocks_with_a_lost_packet_is_not_decoded() {
+        let payload = vec![7; 10_000];
+        let packets = packets_of(&raptorq(BLOCK), &payload);
+        let decoded = raptorq(2 * BLOCK).decode(0, without(packets, 3));
+        assert!(matches!(decoded, Err(Error::OtherBlockSize)));
+    }
+
+    // Ids of `tx`'s packets that no sender with `rx`'s block size and MTU emits.
+    fn foreign_ids(rx: &RaptorQ, tx: &RaptorQ) -> usize {
+        tx.encode(0, &vec![0; tx.block_size() as usize])
+            .iter()
+            .filter(|packet| rx.is_from_other_block_size(packet))
+            .count()
+    }
+
+    fn with_symbols(symbols: u32, repair: u8) -> RaptorQ {
+        RaptorQ::new(MTU, symbols * 1464, repair).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn a_sender_with_the_same_block_size_emits_no_foreign_id(
+            symbols in 1u32..=160,
+            rx_repair in 0u8..=60,
+            tx_repair in 0u8..=60,
+        ) {
+            let (rx, tx) = (with_symbols(symbols, rx_repair), with_symbols(symbols, tx_repair));
+            prop_assert_eq!(foreign_ids(&rx, &tx), 0);
+        }
+
+        // The first ids a sender with another block size emits past what the receiver expects:
+        // its source symbols if its blocks are larger, its first repair packets if smaller.
+        #[test]
+        fn a_sender_with_another_block_size_emits_foreign_ids(
+            rx_symbols in 1u32..=160,
+            tx_symbols in 1u32..=160,
+            tx_repair in 0u8..=60,
+        ) {
+            prop_assume!(rx_symbols != tx_symbols);
+            let (rx, tx) = (with_symbols(rx_symbols, 0), with_symbols(tx_symbols, tx_repair));
+            let expected = if rx_symbols < tx_symbols {
+                tx_symbols - rx_symbols
+            } else {
+                (rx_symbols - tx_symbols).min(tx.nb_packets() - tx_symbols)
+            };
+            prop_assert_eq!(foreign_ids(&rx, &tx), expected as usize);
+        }
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(64))]
+
+        #[test]
+        fn another_repair_percentage_gives_identical_data(
+            rx_repair in 0u8..=60,
+            tx_repair in 0u8..=60,
+            lost in 0usize..16,
+        ) {
+            let new = |repair| RaptorQ::new(MTU, BLOCK, repair).unwrap_or_else(|e| panic!("{e}"));
+            let (rx, tx) = (new(rx_repair), new(tx_repair));
+            let data = block_bytes(&tx, &[7; 10_000]);
+            let packets = tx.encode(0, &data);
+            let decoded = rx.decode(0, without(packets, lost));
+            prop_assert!(matches!(decoded, Ok(Some(decoded)) if decoded == data));
+        }
+    }
+
+    // Past a difference of one symbol size in symbols, the first repair ids of the smaller
+    // blocks are source ids again. A sender that sends enough packets for the receiver to
+    // decode still emits foreign ones.
+    #[test]
+    fn much_smaller_blocks_that_could_be_decoded_have_foreign_ids() {
+        // Symbols of 128 bytes, to get there with small blocks.
+        let small = |symbols: u32, repair| {
+            RaptorQ::new(162, symbols * 128, repair).unwrap_or_else(|e| panic!("{e}"))
+        };
+        let (rx, tx) = (small(200, 0), small(13, 99));
+        assert!(rx.symbol_count - tx.symbol_count > u32::from(rx.config.symbol_size()));
+        assert!(tx.nb_packets() >= rx.min_nb_packets() - MIN_NB_REPAIR_PACKETS);
+        assert!(foreign_ids(&rx, &tx) > 0);
     }
 }

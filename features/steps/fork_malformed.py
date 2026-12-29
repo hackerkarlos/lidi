@@ -19,7 +19,7 @@ from features.steps.fork_block_loss import (
     read_log,
     wait_until,
 )
-from features.steps.fork_udp_dropper import HEADER, RawSink
+from features.steps.fork_udp_dropper import HEADER, RawSink, UdpDropper
 from features.steps.lidi import start_lidi_receive, start_lidi_send
 
 RECEIVER = ('127.0.0.1', 5000)
@@ -31,13 +31,14 @@ TRANSFER_SIZE = 10_000_000
 CHUNK_SIZE = 100_000
 RATE = 5_000_000
 RESET_TIMEOUT = 2
+SMALL_FILE_SIZE = 10_000
 SETTLE_TIMEOUT = 15
 
 
-def setup(context, mode, block_size=20_000):
+def setup(context, mode, block_size=20_000, repair=5):
     context.udp_receive_mode = mode
     context.block_size = block_size
-    context.repair = 5
+    context.repair = repair
     context.reset_timeout = RESET_TIMEOUT
     context.sink = RawSink(context.tcp_receive_port)
     context.sink.start()
@@ -182,3 +183,70 @@ def step_check_next_transfer(context):
     send_paced(context, data)
     context.expected_connections = [(data, True)]
     check_transfer_arrived(context)
+
+
+@given('a receiver behind a dropper in {mode:w} mode, with a block size of {block_size:d}')
+def step_receiver_behind_dropper(context, mode, block_size):
+    # Any value here makes the receiver listen on 6000, behind the dropper.
+    context.network_drop = 'UdpDropper'
+    context.lost_block = None
+    context.dropper = UdpDropper(
+        5000, 6000, lambda block_id, index: block_id == context.lost_block and index == 3)
+    context.dropper.start()
+    context.add_cleanup(context.dropper.stop)
+    # No heartbeat during the scenario: the blocks of the transfer are the next two.
+    context.heartbeat = 3600
+    setup(context, mode, block_size, repair=20)
+
+
+@given('a sender with a block size of {block_size:d} and {repair:d} percent of repair')
+def step_sender_block_repair(context, block_size, repair):
+    context.block_size = block_size
+    context.repair = repair
+    start_lidi_send(context)
+    # The sender's first block is a heartbeat.
+    assert wait_until(lambda: context.dropper.snapshot().blocks, SETTLE_TIMEOUT)
+
+
+@when('a client sends 10 kB and source packet 3 of its last block is lost')
+def step_send_small_with_loss(context):
+    # Block 0 is the heartbeat, block 1 the Start, block 2 the End with the whole file.
+    context.lost_block = 2
+    context.source = numbered_records('small', SMALL_FILE_SIZE)
+    send_paced(context, context.source)
+    time.sleep(RESET_TIMEOUT + 2)
+    traffic = context.dropper.snapshot()
+    assert traffic.error is None, traffic.error
+    assert [(b.block_id, b.kind, b.dropped) for b in traffic.blocks if b.dropped] == [
+        (2, 'end', 1)], traffic.blocks
+
+
+@then('the consumer gets no wrong byte of the file')
+def step_check_file(context):
+    assert_running(context)
+    for connection in context.sink.snapshot():
+        assert_prefix(connection.data, context.source)
+
+
+@then('the receiver reports the block size difference')
+def step_check_report(context):
+    log = read_log(context, 'lidi_receive.log')
+    assert 'block size or mtu differs between lidi-send and lidi-receive' in log, log[-2000:]
+
+
+@given('a receiver alone in {mode:w} mode, with a repair of {repair:d} percent')
+def step_receiver_repair(context, mode, repair):
+    setup(context, mode, repair=repair)
+
+
+@given('a sender with a repair of {repair:d} percent')
+def step_sender_repair(context, repair):
+    context.repair = repair
+    start_lidi_send(context)
+
+
+@when('a client sends 10 MB with that repair')
+def step_send_repair(context):
+    context.source = numbered_records('repair', TRANSFER_SIZE)
+    context.expected_connections = []
+    send_paced(context, context.source)

@@ -1,7 +1,7 @@
 //! Worker for grouping packets according to their block numbers to handle potential UDP packets
 //! reordering
 
-use crate::{ClientLifecycle, dispatch};
+use crate::{ClientLifecycle, dispatch, throttle::Throttle};
 use lidi_protocol as protocol;
 use std::{array, mem};
 
@@ -10,6 +10,20 @@ pub const WINDOW_WIDTH: u8 = u8::MAX / 2;
 struct Block {
     ignore: bool,
     packets: Vec<raptorq::EncodingPacket>,
+}
+
+fn report_other_block_size<Lifecycle>(
+    receiver: &crate::Receiver<Lifecycle>,
+    id: u8,
+    error: &protocol::Error,
+) where
+    Lifecycle: ClientLifecycle,
+{
+    if let Some(blocks) = Throttle::add(&receiver.other_block_size, 1) {
+        log::error!(
+            "block {id}: {error}; {blocks} such block(s) not delivered: the block size or mtu differs between lidi-send and lidi-receive, set the same values on both sides"
+        );
+    }
 }
 
 fn send_to_dispatch<Lifecycle>(
@@ -44,6 +58,14 @@ where
     #[allow(clippy::iter_with_drain)]
     let decoded = receiver.raptorq.decode(id, packets.drain(..));
     packet_vec_pool.push(packets);
+
+    let decoded = match decoded {
+        Ok(decoded) => decoded,
+        Err(e) => {
+            report_other_block_size(receiver, id, &e);
+            None
+        }
+    };
 
     // A sender with another block size, or stray datagrams, can give a decoded block whose
     // header does not fit it: it is lost like one that fails to decode.
