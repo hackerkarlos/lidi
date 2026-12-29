@@ -106,7 +106,10 @@ pub fn start<C>(
         }
         #[cfg(feature = "prometheus")]
         {
-            metrics::counter!("lidi_error_udp_packets").increment(failed as u64);
+            // Only then: looking the counter up takes a lock.
+            if 0 < failed {
+                metrics::counter!("lidi_error_udp_packets").increment(failed as u64);
+            }
             metrics::counter!("lidi_send_udp_packets").increment(sent.datagrams as u64);
             packets_total.increment(sent.datagrams as u64);
         }

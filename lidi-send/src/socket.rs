@@ -150,8 +150,12 @@ impl Send {
         }
     }
 
-    /// Tries every datagram once and leaves out those that cannot be sent: on a one-way link
-    /// the repair packets can make up for one lost datagram, not for the rest of a block.
+    /// Tries every datagram and leaves out those that cannot be sent: on a one-way link the
+    /// repair packets can make up for one lost datagram, not for the rest of a block.
+    ///
+    /// Each is tried once, except with `sendmmsg` after a short count: Linux then reports only
+    /// how many went, and the error only on the next call, which starts with the datagram that
+    /// stopped the first one. [`Sent`] tells what finally became of each datagram.
     pub fn send(&mut self, datagrams: &mut [&mut [u8]]) -> Sent {
         let mut sent = Sent {
             datagrams: 0,
