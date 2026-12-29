@@ -330,7 +330,7 @@ mod tests {
 
     /// Writes to `stream` until the kernel takes nothing more, and returns how much it took.
     /// Nothing may be reading the other end.
-    #[cfg(any(feature = "to-tcp", feature = "to-tls"))]
+    #[cfg(feature = "to-tcp")]
     fn fill(stream: &mut std::net::TcpStream) -> usize {
         stream
             .set_write_timeout(Some(time::Duration::from_millis(200)))
@@ -343,116 +343,6 @@ mod tests {
             }
         }
         queued
-    }
-
-    /// `close_notify` over a real TLS connection.
-    #[cfg(feature = "to-tls")]
-    mod close_notify {
-        use super::*;
-        use lidi_command_utils::config::TlsConfig;
-        use openssl::ssl::{SslAcceptor, SslFiletype, SslMethod, SslStream};
-        use std::{
-            io::Read,
-            net,
-            os::fd::{AsRawFd, BorrowedFd},
-        };
-
-        const LIMIT: time::Duration = time::Duration::from_secs(1);
-        /// A TLS 1.3 alert: record header, two bytes, content type and tag.
-        const ALERT_RECORD: usize = 24;
-
-        /// A server with a certificate of its own.
-        fn acceptor(name: &str) -> SslAcceptor {
-            let directory = std::env::temp_dir().join(format!("lidi-{name}-{}", process::id()));
-            std::fs::create_dir_all(&directory).unwrap();
-            let (key, certificate) = (directory.join("key.pem"), directory.join("cert.pem"));
-            let made = process::Command::new("openssl")
-                .args([
-                    "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                ])
-                .args(["-subj", "/CN=localhost", "-keyout"])
-                .arg(&key)
-                .arg("-out")
-                .arg(&certificate)
-                .output()
-                .unwrap();
-            assert!(made.status.success(), "openssl failed");
-
-            let mut builder =
-                SslAcceptor::mozilla_intermediate_v5(SslMethod::tls_server()).unwrap();
-            builder
-                .set_private_key_file(&key, SslFiletype::PEM)
-                .unwrap();
-            builder.set_certificate_chain_file(&certificate).unwrap();
-            std::fs::remove_dir_all(&directory).unwrap();
-            builder.build()
-        }
-
-        /// A consumer connection as the receiver has it at the end of a transfer, with nothing
-        /// more fitting in the socket, and how much was put there.
-        fn full_connection(
-            name: &str,
-        ) -> (
-            Box<dyn lidi_receive::Client>,
-            SslStream<net::TcpStream>,
-            usize,
-        ) {
-            let acceptor = acceptor(name);
-            let listener = net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let address = listener.local_addr().unwrap();
-            let server =
-                thread::spawn(move || acceptor.accept(listener.accept().unwrap().0).unwrap());
-
-            let context = tls::ClientContext::try_from(&TlsConfig::default())
-                .unwrap_or_else(|e| panic!("{e}"));
-            let client = tls::TcpStream::connect_with_timeout(&context, &address, Some(LIMIT))
-                .unwrap_or_else(|e| panic!("{e}"));
-            let consumer = server.join().unwrap();
-
-            // Under the TLS layer, so that no record is left half written there.
-            // SAFETY: the descriptor is that of `client`, which is open while it is borrowed.
-            let socket = unsafe { BorrowedFd::borrow_raw(client.as_raw_fd()) };
-            let mut socket = net::TcpStream::from(socket.try_clone_to_owned().unwrap());
-            let queued = fill(&mut socket);
-
-            let mut client = bounded(client, Some(LIMIT), tls::TcpStream::set_write_timeout)
-                .unwrap_or_else(|e| panic!("{e}"));
-            client.reset_on_close(false).unwrap();
-            (client, consumer, queued)
-        }
-
-        #[test]
-        fn a_consumer_that_does_not_read_is_given_up() {
-            let (mut client, _consumer, _) = full_connection("stalled");
-
-            let started = time::Instant::now();
-            let error = client.finish().unwrap_err();
-
-            assert_eq!(error.to_string(), "the consumer did not read for 1 seconds");
-            assert!(started.elapsed() >= LIMIT && started.elapsed() < 3 * LIMIT);
-        }
-
-        #[test]
-        fn a_consumer_that_reads_again_within_the_limit_gets_it() {
-            let (mut client, consumer, queued) = full_connection("resumed");
-            consumer
-                .get_ref()
-                .set_read_timeout(Some(5 * LIMIT))
-                .unwrap();
-
-            let reader = thread::spawn(move || {
-                thread::sleep(LIMIT / 2);
-                let mut received = Vec::new();
-                consumer.get_ref().read_to_end(&mut received).unwrap();
-                received.len()
-            });
-            let started = time::Instant::now();
-            client.finish().unwrap();
-            assert!(started.elapsed() >= LIMIT / 2, "close_notify did not block");
-            drop(client);
-
-            assert_eq!(reader.join().unwrap(), queued + ALERT_RECORD);
-        }
     }
 
     /// On a real socket, a write that times out does not mean that nothing was read: with

@@ -329,3 +329,124 @@ pub(crate) fn init() {
     log::debug!("{}", openssl::version::version());
     openssl::init();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{Read, Write},
+        thread,
+    };
+
+    const TIMEOUT: time::Duration = time::Duration::from_millis(200);
+    /// How long the peer and the retries are given before the test fails.
+    const PATIENCE: time::Duration = time::Duration::from_secs(5);
+    const PAYLOAD: [u8; 32 * 1024] = [7; 32 * 1024];
+
+    /// A server with a certificate of its own, made in memory.
+    fn listener() -> TcpListener {
+        use openssl::{asn1::Asn1Time, hash::MessageDigest, pkey::PKey, rsa::Rsa, x509};
+
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let mut name = x509::X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "localhost").unwrap();
+        let name = name.build();
+        let mut certificate = x509::X509Builder::new().unwrap();
+        certificate.set_version(2).unwrap();
+        certificate.set_subject_name(&name).unwrap();
+        certificate.set_issuer_name(&name).unwrap();
+        certificate.set_pubkey(&key).unwrap();
+        certificate
+            .set_not_before(&Asn1Time::days_from_now(0).unwrap())
+            .unwrap();
+        certificate
+            .set_not_after(&Asn1Time::days_from_now(1).unwrap())
+            .unwrap();
+        certificate.sign(&key, MessageDigest::sha256()).unwrap();
+
+        let method = openssl::ssl::SslMethod::tls_server();
+        let mut tls = openssl::ssl::SslAcceptor::mozilla_intermediate_v5(method).unwrap();
+        tls.set_private_key(&key).unwrap();
+        tls.set_certificate(&certificate.build()).unwrap();
+
+        TcpListener {
+            listener: net::TcpListener::bind("127.0.0.1:0").unwrap(),
+            tls: tls.build(),
+        }
+    }
+
+    /// A connection on which `PAYLOAD` is sent and nothing more fits, with its peer, which
+    /// has read nothing yet, and the number of bytes of filler after the payload.
+    fn full_connection() -> (TcpStream, TcpStream, usize) {
+        let listener = listener();
+        let address = listener.listener.local_addr().unwrap();
+        let server = thread::spawn(move || listener.accept());
+
+        let context = ClientContext::try_from(&crate::config::TlsConfig::default())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let mut client = TcpStream::connect_with_timeout(&context, &address, Some(PATIENCE))
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (peer, _) = server
+            .join()
+            .unwrap()
+            .and_then(|accepted| accepted)
+            .unwrap_or_else(|e| panic!("{e}"));
+        client.write_all(&PAYLOAD).unwrap();
+
+        // Under the TLS layer, so that no record is left half written there. The peer has to
+        // skip these bytes.
+        client.set_write_timeout(Some(TIMEOUT)).unwrap();
+        let mut socket = client.0.get_ref();
+        let (mut filler, mut refusals) = (0, 0);
+        while refusals < 3 {
+            match socket.write(&[0; 16 * 1024]) {
+                Ok(written) => (filler, refusals) = (filler + written, 0),
+                Err(_) => refusals += 1,
+            }
+        }
+
+        (client, peer, filler)
+    }
+
+    #[test]
+    fn close_notify_to_a_peer_that_does_not_read_would_block() {
+        let (mut client, _peer, _) = full_connection();
+
+        // Again too: a second call takes up the alert that is still to be sent.
+        for _ in 0..2 {
+            let error = client.close_notify().unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+        }
+    }
+
+    #[test]
+    fn close_notify_tried_again_reaches_a_peer_that_reads() {
+        let (mut client, mut peer, filler) = full_connection();
+        let error = client.close_notify().unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+
+        let reader = thread::spawn(move || {
+            peer.0.get_ref().set_read_timeout(Some(PATIENCE)).unwrap();
+            let mut payload = vec![0; PAYLOAD.len()];
+            peer.read_exact(&mut payload).unwrap();
+            assert!(payload == PAYLOAD);
+            peer.0.get_ref().read_exact(&mut vec![0; filler]).unwrap();
+            // The clean end: nothing more, and close_notify rather than a closed socket.
+            assert_eq!(peer.read(&mut [0; 1]).unwrap(), 0);
+            assert!(
+                peer.0
+                    .get_shutdown()
+                    .contains(openssl::ssl::ShutdownState::RECEIVED)
+            );
+        });
+
+        let started = time::Instant::now();
+        while let Err(error) = client.close_notify() {
+            assert_eq!(error.kind(), io::ErrorKind::WouldBlock, "{error}");
+            assert!(started.elapsed() < PATIENCE, "close_notify still blocked");
+        }
+        reader.join().unwrap();
+        // Armed by `connect`: dropping would else reset.
+        client.reset_on_close(false).unwrap();
+    }
+}

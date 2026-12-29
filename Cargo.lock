@@ -796,7 +796,6 @@ dependencies = [
  "lidi-protocol",
  "log",
  "metrics",
- "openssl",
  "raptorq",
 ]
 
