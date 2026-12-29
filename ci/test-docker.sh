@@ -7,7 +7,9 @@
 # TEST_DOCKER_SHARDS (1 to 4; 4 when unset or empty) is the number of containers running at
 # a time. Each has its own network, process list and /dev/shm, because scenarios use fixed
 # ports and paths. A full run writes its logs to a new directory in target/test-docker/ and
-# keeps those of the last 10 runs.
+# keeps those of the last 10 finished runs.
+#
+# Runs on Linux only: it needs flock(1).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -65,11 +67,26 @@ count_scenarios() {
         END { print n + 0 }' "$2"
 }
 
-# Run directories sort by their start time.
+# Creates this run's log directory and locks it (descriptor 9) until the run ends, however
+# it ends. Called with the lock on LOGS_ROOT held, so no other run sees it unlocked.
+create_logs() {
+    LOGS=$(mktemp -d "$LOGS_ROOT/$(date +%Y%m%d-%H%M%S.%3N)-XXXXXX")
+    export LOGS
+    exec 9>"$LOGS/lock"
+    flock 9
+}
+
+# Removes the oldest logs of finished runs: those whose lock is free. The names sort by
+# start time. Called with the lock on LOGS_ROOT held.
 remove_old_logs() {
-    local runs=("$LOGS_ROOT"/*/)
-    local excess=$((${#runs[@]} - KEEP_RUNS))
-    [ "$excess" -le 0 ] || rm -rf "${runs[@]:0:excess}"
+    local dir excess finished=()
+    for dir in "$LOGS_ROOT"/*/; do
+        if flock --nonblock "$dir/lock" true; then
+            finished+=("$dir")
+        fi
+    done
+    excess=$((${#finished[@]} - KEEP_RUNS))
+    [ "$excess" -le 0 ] || rm -rf "${finished[@]:0:excess}"
 }
 
 remove_containers() {
@@ -97,14 +114,17 @@ if [ $# -gt 0 ]; then
 fi
 
 mkdir -p "$LOGS_ROOT"
-LOGS=$(mktemp -d "$LOGS_ROOT/$(date +%Y%m%d-%H%M%S)-XXXXXX")
-export LOGS
+{
+    flock 8
+    create_logs
+    remove_old_logs
+} 8>"$LOGS_ROOT/lock"
 echo "logs: $PWD/$LOGS"
-remove_old_logs
 
-# A dry run leaves every selected scenario "untested".
+# A dry run leaves every selected scenario "untested", and "skipped" those the tags exclude.
 just_test --dry-run --format null features >"$LOGS/dry-run.txt" 2>&1
 expected=$(count_scenarios untested "$LOGS/dry-run.txt")
+excluded=$(count_scenarios skipped "$LOGS/dry-run.txt")
 
 # Largest file first, so that a long one does not start last.
 # shellcheck disable=SC2011,SC2012  # feature files have plain names
@@ -112,12 +132,13 @@ ls -S features/*.feature | xargs -P "$SHARDS" -I{} bash -c 'run_shard "$1"' _ {}
 
 failed=0
 passed=0
+skipped=0
 for feature in features/*.feature; do
     name=$(basename "$feature" .feature)
     read -r rc seconds <"$LOGS/$name.result"
     passed=$((passed + $(count_scenarios passed "$LOGS/$name.log")))
+    skipped=$((skipped + $(count_scenarios skipped "$LOGS/$name.log")))
     status=ok
-    [ "$(count_scenarios skipped "$LOGS/$name.log")" -eq 0 ] || status=SKIPS
     if [ "$rc" -ne 0 ]; then
         status=FAILED
         failed=$((failed + 1))
@@ -127,6 +148,7 @@ for feature in features/*.feature; do
         "$(grep -E '^[0-9]+ scenarios? ' "$LOGS/$name.log" || echo 'no summary')"
 done
 
-# A skipped scenario did not pass, so it fails the run too.
-echo "$passed of $expected selected scenarios passed, $failed feature files failed"
-[ "$failed" -eq 0 ] && [ "$expected" -gt 0 ] && [ "$passed" -eq "$expected" ]
+echo "$passed of $expected selected scenarios passed, $failed feature files failed," \
+    "$((skipped - excluded)) unexpected skips"
+[ "$failed" -eq 0 ] && [ "$expected" -gt 0 ] && [ "$passed" -eq "$expected" ] \
+    && [ "$skipped" -eq "$excluded" ]
