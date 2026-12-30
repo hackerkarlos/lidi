@@ -155,7 +155,8 @@ impl Send {
     ///
     /// Each is tried once, except with `sendmmsg` after a short count: Linux then reports only
     /// how many went, and the error only on the next call, which starts with the datagram that
-    /// stopped the first one. [`Sent`] tells what finally became of each datagram.
+    /// stopped the first one, and which may well succeed. [`Sent`] tells how many datagrams went
+    /// in the end, and the last error if that is not all of them.
     pub fn send(&mut self, datagrams: &mut [&mut [u8]]) -> Sent {
         let mut sent = Sent {
             datagrams: 0,

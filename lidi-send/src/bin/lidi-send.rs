@@ -7,13 +7,14 @@ use lidi_send as send;
 use std::net;
 use std::{
     io::{self, Read},
-    process, sync, thread, time,
+    process, sync, thread,
 };
 #[cfg(feature = "from-unix")]
 use std::{os::unix, path};
 
 /// Pause after a failed accept: an error such as too many open files lasts a while.
-const ACCEPT_RETRY_DELAY: time::Duration = time::Duration::from_millis(100);
+#[cfg(any(feature = "from-tcp", feature = "from-tls", feature = "from-unix"))]
+const ACCEPT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
 
 enum Client {
     #[cfg(feature = "from-tcp")]
