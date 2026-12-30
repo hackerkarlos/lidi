@@ -62,7 +62,8 @@ pub(crate) fn serve(
     Ok(())
 }
 
-/// Creates every series of `role` at 0, and keeps `lidi_uptime_seconds` up to date.
+/// Creates every series of `role` at 0, except `lidi_start_time_seconds`, which is now and
+/// tells one run of the process from the next, and `lidi_info`, and keeps `lidi_uptime_seconds` up to date.
 ///
 /// # Errors
 ///
@@ -102,6 +103,8 @@ pub fn register(role: &'static str, block_bytes: u32, repair_pct: u8, mtu: u16) 
     for &name in upstream {
         metrics::counter!(name).increment(0);
     }
+
+    series!(role, gauge, "lidi_start_time_seconds").set(unix_time());
 
     let started = time::Instant::now();
     let uptime = series!(role, gauge, "lidi_uptime_seconds");
@@ -171,9 +174,13 @@ pub fn packets_total(role: &'static str) -> metrics::Counter {
 
 /// Records that a heartbeat arrived now.
 pub fn heartbeat_seen(role: &'static str) {
-    // A clock before 1970 reads as "no heartbeat yet".
-    let now = time::SystemTime::now()
+    series!(role, gauge, "lidi_last_heartbeat_unix_seconds").set(unix_time());
+}
+
+// A clock before 1970 reads as 0, which is also "no heartbeat yet".
+fn unix_time() -> f64 {
+    time::SystemTime::now()
         .duration_since(time::UNIX_EPOCH)
-        .unwrap_or_default();
-    series!(role, gauge, "lidi_last_heartbeat_unix_seconds").set(now.as_secs_f64());
+        .unwrap_or_default()
+        .as_secs_f64()
 }

@@ -81,7 +81,7 @@ def crate_version():
 
 
 def expected_at_start(role):
-    """{key: value} of a side that has done nothing; lidi_uptime_seconds runs, so None."""
+    """{key: value} of a side that has done nothing; None for the two times."""
     def key(name, **labels):
         return (name, frozenset({'role': role, **labels}.items()))
 
@@ -90,6 +90,7 @@ def expected_at_start(role):
     fork.update({key(name): 0 for name in
                  ('lidi_active_transfers', 'lidi_bytes_total', 'lidi_packets_total')})
     fork[key('lidi_uptime_seconds')] = None
+    fork[key('lidi_start_time_seconds')] = None
     fork[key('lidi_info', version=crate_version(), **INFO)] = 1
     if role == 'receive':
         fork[key('lidi_last_heartbeat_unix_seconds')] = 0
@@ -166,15 +167,19 @@ def first_page(role, process):
 
 @when('lidi-send and lidi-receive start and are read as soon as they answer')
 def step_first_pages(context):
-    context.pages = {}
+    context.pages, context.started = {}, {}
+    before = time.time()
     receiver = start(context, 'lidi-receive', [
         '--from', '127.0.0.1', '--ports', str(UDP_PORT),
         '--to', f'tcp:127.0.0.1:{SINK_PORT}', *LISTEN['receive'], *CODING])
     context.pages['receive'] = first_page('receive', receiver)
+    context.started['receive'] = (before, time.time())
+    before = time.time()
     sender = start(context, 'lidi-send', [
         '--from', f'tcp:127.0.0.1:{SEND_PORT}', '--to', '127.0.0.1', '--ports', str(UDP_PORT),
         *LISTEN['send'], *CODING])
     context.pages['send'] = first_page('send', sender)
+    context.started['send'] = (before, time.time())
 
 
 @then('the first page of each metrics port has every series at 0')
@@ -196,6 +201,15 @@ def step_uptime(context, seconds):
     for role in METRICS_PORTS:
         assert wait_until(lambda: metric(role, 'lidi_uptime_seconds') >= seconds, seconds + 3), (
             f'{role}: {metric(role, "lidi_uptime_seconds")}')
+
+
+@then('lidi_start_time_seconds stays the time each side was started')
+def step_start_time(context):
+    for role, page in context.pages.items():
+        started = metric(role, 'lidi_start_time_seconds')
+        earliest, latest = context.started[role]
+        assert earliest <= started <= latest, f'{role}: {earliest}, {started}, {latest}'
+        assert started == value(page, 'lidi_start_time_seconds', role=role), role
 
 
 def transfers(role):

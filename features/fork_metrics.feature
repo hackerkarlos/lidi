@@ -8,6 +8,7 @@ Feature: lidi-send and lidi-receive expose the transfer metrics that monitoring 
     When lidi-send and lidi-receive start and are read as soon as they answer
     Then the first page of each metrics port has every series at 0
     And lidi_uptime_seconds reaches 2 on both sides
+    And lidi_start_time_seconds stays the time each side was started
 
   Scenario: A complete and an aborted transfer are each counted once on both sides
     Given a metered diode with a consumer

@@ -26,8 +26,8 @@ prometheus_listen = "disabled"  # or omit the setting
 ## Transfer Metrics (both sides)
 
 These series of this fork are what monitoring and lidi-mirror read. Each carries
-`role="send"` (lidi-send) or `role="receive"` (lidi-receive). All exist, at 0 (`lidi_info` at 1),
-from the first answer of the metrics port: a missing series means that metrics are off, which is
+`role="send"` (lidi-send) or `role="receive"` (lidi-receive). All exist, at 0 (except
+`lidi_info` and `lidi_start_time_seconds`), from the first answer of the metrics port: a missing series means that metrics are off, which is
 the default (set `prometheus_listen`, or `--prometheus-listen`). The oneshot binaries serve no
 metrics.
 
@@ -41,10 +41,12 @@ metrics.
 | `lidi_packets_total` | counter | UDP datagrams sent, heartbeats included; failed sends are not (equals `lidi_send_udp_packets`). `lidi_error_udp_packets` counts the datagrams that were finally not sent (with `sendmmsg`, one that stopped a call is attempted again and counts as sent if that works); the others of their block are still sent | UDP datagrams received, heartbeats and malformed ones included (equals `lidi_receive_udp_packets`) |
 | `lidi_last_heartbeat_unix_seconds` | gauge | Not exposed | Unix time, with a fraction, at which the last heartbeat arrived; 0 until the first |
 | `lidi_uptime_seconds` | gauge | Whole seconds since start, updated every second | The same |
+| `lidi_start_time_seconds` | gauge | Unix time, with a fraction, at which the process started. Set once: another value means that the process was restarted, however soon after the last scrape | The same |
 | `lidi_info{version,block_bytes,repair_pct,mtu}` | gauge | Always 1. The labels are the version and the configured (not the rounded down, effective) block size, repair percentage and MTU | The same |
 
 Each started transfer ends exactly once, as finished or as aborted, so at rest
-`lidi_active_transfers` is started - finished - aborted. All series restart at 0 with the process.
+`lidi_active_transfers` is started - finished - aborted. All series but `lidi_info` and
+`lidi_start_time_seconds` restart at 0 with the process.
 
 On lidi-receive:
 
