@@ -301,14 +301,14 @@ nothing else.
 ### LidiClientQueueFull
 
 **Meaning:** `lidi-receive` could not queue a block for a transfer
-(`lidi_receive_client_queue_full`), and that transfer is aborted. Three causes:
+(`lidi_receive_client_queue_full`), and that transfer is aborted. Four causes:
 
 - the consumer reads more slowly than data arrives;
+- the blocks of all transfers together reached `max_queued_blocks`. The transfer
+  that failed can be another than the slow one;
 - the consumer is down or closed the connection. This raises the counter only
   sometimes; `LidiTransfersAborted` fires either way;
 - the transfer is for an endpoint that `lidi-receive` is not configured with.
-- the blocks of all transfers together reached `max_queued_blocks`. The transfer
-  that failed can be another than the slow one;
 
 **First check:** `journalctl -u lidi-receive | grep -E 'client |invalid endpoint'`.
 
