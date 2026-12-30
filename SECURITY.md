@@ -52,3 +52,15 @@ stream is truncated, and `lidi-receive` counts the transfer as aborted.
 
 If the source program dies but its connection to `lidi-send` closes normally, `lidi-send`
 cannot know that the stream is incomplete: it is delivered as a complete one.
+
+## Metrics endpoint
+
+`lidi-send` and `lidi-receive` serve `/metrics` when `prometheus_listen` is set
+(off by default). The endpoint has **no login and no encryption**: anyone who
+reaches it can read it. It must not be reachable from untrusted networks. Listen
+on `127.0.0.1`, or on a management network that only the monitoring can reach.
+
+It reveals the version and the link parameters, and how much is transferred and
+when, hence the sizes and times of transfers. The metrics of LOW stay on LOW and
+those of HIGH on HIGH: do not carry them across the diode boundary by another
+path, such as a monitoring network that both sides are on.
