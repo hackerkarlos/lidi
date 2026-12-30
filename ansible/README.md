@@ -115,7 +115,7 @@ sets (the ones in "Shared").
 | Variable           | Default  | Notes |
 |--------------------|----------|-------|
 | `lidi_mtu`         | `1500`   | MTU of the diode link, 1280 to 9000 |
-| `lidi_block_bytes` | `220000` | RaptorQ block size; lidi rounds it down to a whole number of packets |
+| `lidi_block_bytes` | `220000` | RaptorQ block size; lidi rounds it down to a whole number of packets. At most S+1 packets of S bytes (S = `lidi_mtu` - 34, rounded down to 8): 1465 packets, about 2.1 MB, at MTU 1500 |
 | `lidi_repair_pct`  | `5`      | repair packets, percent of each block, 0 to 99 |
 | UDP port           | none     | the port of `lidi_send_to` and of `lidi_receive_from` |
 
@@ -123,7 +123,13 @@ With the default block and MTU, `lidi_repair_pct: 5` lets a block survive the
 loss of 9 of its packets (lidi's own default, 1, only 2).
 
 When the inventory holds both sides, the play stops if any of the four differ,
-also with `--limit`. **With one side per inventory** (two control nodes, as on
+also with `--limit`.
+
+A block larger than the maximum above is refused: then
+`lidi-receive` could not always tell that the other side uses another block
+size (see `SECURITY.md`).
+
+**With one side per inventory** (two control nodes, as on
 a real diode) it cannot check: it prints
 `mtu=... block=... repair=... port=...`. Compare that line between the two
 runs yourself.
@@ -133,7 +139,7 @@ runs yourself.
 | Variable                   | Default | Notes |
 |----------------------------|---------|-------|
 | `lidi_user` / `lidi_group` | `lidi`  | service identity |
-| `lidi_home`                | `/var/lib/lidi` | home directory; apart from `/var/lib/lidi-build`, not above or below it |
+| `lidi_home`                | `/var/lib/lidi` | home directory of its own: new, or already owned by `lidi_user` (which is not root), and no symlink; apart from `/var/lib/lidi-build`, not above or below it |
 | `lidi_install_prefix`      | `/usr/local/bin` | binary install directory |
 | `lidi_config_dir`          | `/etc/lidi` | configuration directory |
 | `lidi_install_method`      | `source` | `source` or `binary` |
@@ -173,8 +179,11 @@ With both sources set, both lead to the receiver's one destination.
 | `lidi_receive_from`              | yes        | `<ip>:<port>` to listen on for the UDP packets |
 | `lidi_receive_to_tcp`            | one of two | consumer; `lidi-receive` connects to it |
 | `lidi_receive_to_unix`           | one of two | consumer's Unix socket, see "Unix sockets" |
-| `lidi_receive_abort_timeout`     | no (`60`)  | seconds, above 0; see below |
-| `lidi_receive_client_queue_size` | no (`1024`) | blocks, above 0; see below |
+| `lidi_receive_abort_timeout`     | no (`60`)  | seconds, above the reset timeout; see below |
+| `lidi_receive_client_queue_size` | no (`1024`) | blocks of one transfer that may wait, above 0; see below |
+| `lidi_receive_max_queued_blocks` | no (`3200`) | blocks of all transfers that may wait, at least `lidi_receive_client_queue_size`; see below |
+| `lidi_receive_dispatch_queue_size` | no (`128`) | decoded blocks not yet dispatched, above 0 |
+| `lidi_receive_clients_queue_size` | no (`256`) | transfers that may wait for one of the `lidi_max_clients` slots, above 0 |
 | `lidi_receive_reset_timeout`     | no (lidi: 2) | seconds without packets before the decoder state is reset |
 | `lidi_receive_hash`              | no (`false`) | verify the sender's hash |
 | `lidi_receive_flush`             | no (`false`) | pass data on without waiting |
@@ -195,17 +204,45 @@ directory. It must exist at every boot, for example with
 
 **Abort timeout.** A transfer is aborted when no data arrives for it, or its
 consumer reads nothing, for this long. It must be longer than the longest
-pause of a consumer, and of a producer. With a TLS consumer (configured by
+pause of a consumer, and of a producer, and longer than the reset timeout
+(`lidi_receive_reset_timeout`, 2 s by default). With a TLS consumer (configured by
 hand; the playbook writes none) it must take at least 16 kB within that time.
 
-**Queue size and memory.** Each transfer has two queues of up to
-`lidi_receive_client_queue_size` blocks, so `lidi-receive` may use about
+**Queue limits and memory.** `lidi-receive` holds decoded blocks until the
+consumer takes them. In the worst case it holds this many blocks of
+`lidi_block_bytes`:
 
-    2 * lidi_max_clients * lidi_receive_client_queue_size * lidi_block_bytes
+| Term | Default | What it is |
+|------|---------|------------|
+| `lidi_receive_max_queued_blocks`   | 3200 | blocks that wait for the consumers, in whatever queue |
+| `lidi_receive_dispatch_queue_size` | 128  | decoded blocks not yet dispatched |
+| 17                                 | 17   | held until the sender's block size is proved, and the one being decoded |
+| 2 * (`lidi_max_clients` + `lidi_receive_clients_queue_size`) | 516 | two blocks that end each transfer, running or waiting, taken beyond the limit |
+| 128                                | 128  | blocks whose packets are not all decoded yet (usually 1 or 2) |
+| **Total**                          | **3989** | **x 220000 bytes = 878 MB** |
 
-bytes: about 900 MB with the defaults. A full queue **aborts the transfer**, so
-the value also sets how far a consumer may lag behind: 1024 blocks of 220000
-bytes are about 225 MB per queue.
+These are counted blocks, not measured process memory. Beside them are the
+program, the socket buffer (see "Kernel buffer") and the received datagrams that
+are not yet sorted into blocks: their queue has no limit, and stays near empty
+while the decoder keeps up. The figure grows with `lidi_block_bytes`: with a
+larger block, lower `lidi_receive_max_queued_blocks`.
+
+What happens at a limit:
+
+- **`lidi_receive_client_queue_size`** (one transfer): the transfer is aborted.
+  It sets how far a consumer may lag behind: 1024 blocks are about 225 MB.
+- **`lidi_receive_max_queued_blocks`** (all transfers): the transfer whose block
+  finds no place is aborted, and its waiting blocks are freed. That can be a
+  healthy transfer while a slow one holds the places.
+- **`lidi_receive_clients_queue_size`**: with all slots taken and that many
+  transfers waiting, the next one is rejected.
+- **`lidi_receive_dispatch_queue_size`**: the decoder waits; nothing is aborted.
+
+An aborted or rejected transfer is logged and counted
+(`lidi_transfers_total{result="aborted"}`; a full queue or block limit also in
+`lidi_receive_client_queue_full`). The source must send it again. A consumer
+that does not read keeps its blocks until the abort timeout, and up to 2 blocks
+of a transfer already given up.
 
 ### Removed since 2.1.1
 

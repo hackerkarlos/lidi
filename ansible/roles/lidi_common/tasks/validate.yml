@@ -1,5 +1,5 @@
 ---
-# Checks of the settings shared by both sides. Nothing here touches a target, so
+# Checks of the settings shared by both sides. Nothing here changes a target, so
 # that a rejected setting leaves every host as it was.
 
 - name: Reject removed variables
@@ -53,18 +53,24 @@
   loop_control:
     label: "{{ item.name }}"
 
-# A RaptorQ symbol is the MTU less 34 bytes of headers, rounded down to 8, and a
-# block has at most 56403 of them.
+# A RaptorQ symbol is the MTU less 34 bytes of headers, rounded down to 8. With S
+# bytes in a symbol, lidi-receive always detects another block size on the other
+# side only while a block holds at most S + 1 of them (see SECURITY.md).
 - name: Check that lidi_block_bytes suits lidi_mtu
   tags: [validate]
   ansible.builtin.assert:
     that:
       - lidi_block_bytes | int >= (lidi_mtu | int - 34) // 8 * 8
-      - lidi_block_bytes | int // ((lidi_mtu | int - 34) // 8 * 8) <= 56403
+      - lidi_block_bytes | int // lidi_common_symbol | int <= lidi_common_symbol | int + 1
     fail_msg: >-
-      lidi_block_bytes ({{ lidi_block_bytes }}) must hold from 1 to 56403 packets
-      of {{ (lidi_mtu | int - 34) // 8 * 8 }} bytes.
+      lidi_block_bytes ({{ lidi_block_bytes }}) must hold from 1 to
+      {{ lidi_common_symbol | int + 1 }} packets of {{ lidi_common_symbol }} bytes:
+      at most {{ (lidi_common_symbol | int + 2) * lidi_common_symbol | int - 1 }}
+      bytes at this lidi_mtu. Only up to that size is a different block size on the
+      other side always detected.
     quiet: true
+  vars:
+    lidi_common_symbol: "{{ (lidi_mtu | int - 34) // 8 * 8 }}"
 
 - name: Check the install method
   tags: [validate]
@@ -140,6 +146,14 @@
     quiet: true
   loop: [lidi_build_user, lidi_build_group, lidi_build_home, lidi_source_dir]
 
+# root would own, and so pass for its own, any system directory.
+- name: Check that the service is not root
+  tags: [validate]
+  ansible.builtin.assert:
+    that: lidi_user != 'root'
+    fail_msg: lidi_user must not be root.
+    quiet: true
+
 - name: Check that the service is not the build account
   tags: [validate]
   ansible.builtin.assert:
@@ -207,3 +221,32 @@
       - /var/run
       - /var/tmp
   loop: [lidi_send_from_unix, lidi_receive_to_unix]
+
+# The user and file tasks give lidi_home the owner and mode of the service, and a
+# symlink would pass them on to what it points to.
+- name: Look at lidi_home on the target
+  tags: [validate]
+  ansible.builtin.stat:
+    path: "{{ lidi_home }}"
+    follow: false
+    get_checksum: false
+    get_mime: false
+    get_attributes: false
+  become: true
+  register: lidi_common_home
+
+- name: Check that lidi_home is new or lidi's own directory
+  tags: [validate]
+  ansible.builtin.assert:
+    that: >-
+      not lidi_common_home.stat.exists
+      or (lidi_common_home.stat.isdir
+      and lidi_common_home.stat.pw_name | default('') == lidi_user
+      and lidi_common_home.stat.uid != 0)
+    fail_msg: >-
+      lidi_home must be a directory of lidi's own, not a symlink (got
+      "{{ lidi_home }}": {{ 'a symlink' if lidi_common_home.stat.islnk | default(false)
+      else 'owned by ' ~ lidi_common_home.stat.pw_name | default('an unknown user') }}).
+      The play would give it the owner and mode of the service. Use a new
+      directory, or, if this one is only lidi's, chown it to {{ lidi_user }}.
+    quiet: true

@@ -7,7 +7,10 @@ lidi_receive_to_tcp: ""          # required if lidi_receive_to_unix is empty
 lidi_receive_to_unix: ""         # required if lidi_receive_to_tcp is empty
 
 lidi_receive_abort_timeout: 60   # seconds; see README before lowering
-lidi_receive_client_queue_size: 1024   # blocks, per queue; see README (memory)
+lidi_receive_client_queue_size: 1024   # blocks of one transfer; see README (memory)
+lidi_receive_max_queued_blocks: 3200   # blocks of all transfers together
+lidi_receive_dispatch_queue_size: 128  # decoded blocks not yet dispatched
+lidi_receive_clients_queue_size: 256   # transfers that wait for a worker
 lidi_receive_reset_timeout: ""   # seconds, empty = lidi's default (2)
 lidi_receive_hash: false
 lidi_receive_flush: false

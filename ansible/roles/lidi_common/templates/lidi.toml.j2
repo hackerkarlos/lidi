@@ -36,6 +36,10 @@ from = {{ (lidi_receive_from.split(':') | first) | to_json }}
 to = {{ [sink, sink] | to_json }}
 abort_timeout = {{ lidi_receive_abort_timeout | int }}
 client_queue_size = {{ lidi_receive_client_queue_size | int }}
+# Together these bound the memory of the blocks that wait: see the Ansible README.
+max_queued_blocks = {{ lidi_receive_max_queued_blocks | int }}
+dispatch_queue_size = {{ lidi_receive_dispatch_queue_size | int }}
+clients_queue_size = {{ lidi_receive_clients_queue_size | int }}
 {%   if lidi_receive_reset_timeout | string | length > 0 %}
 reset_timeout = {{ lidi_receive_reset_timeout | int }}
 {%   endif %}

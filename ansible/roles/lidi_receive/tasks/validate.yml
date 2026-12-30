@@ -69,6 +69,43 @@
       (got "{{ lidi_receive_reset_timeout }}").
     quiet: true
 
+# A transfer whose start is still held, up to the reset timeout, must not be given up.
+- name: Check that lidi_receive_abort_timeout is above the reset timeout
+  tags: [validate]
+  ansible.builtin.assert:
+    that: lidi_receive_abort_timeout | int > lidi_receive_reset | int
+    fail_msg: >-
+      lidi_receive_abort_timeout ({{ lidi_receive_abort_timeout }}) must be above
+      the reset timeout ({{ lidi_receive_reset }}): lidi_receive_reset_timeout,
+      2 seconds when empty.
+    quiet: true
+  vars:
+    lidi_receive_reset: "{{ lidi_receive_reset_timeout | string | default('2', true) }}"
+
+- name: Check the queue limits
+  tags: [validate]
+  ansible.builtin.assert:
+    that: lookup('ansible.builtin.vars', item) | string is match('^[1-9][0-9]*\Z')
+    fail_msg: >-
+      {{ item }} must be a whole number above 0
+      (got "{{ lookup('ansible.builtin.vars', item) }}"); lidi takes 0 as no limit,
+      and then its memory has none.
+    quiet: true
+  loop:
+    - lidi_receive_max_queued_blocks
+    - lidi_receive_dispatch_queue_size
+    - lidi_receive_clients_queue_size
+
+- name: Check that one transfer can fill its queue
+  tags: [validate]
+  ansible.builtin.assert:
+    that: lidi_receive_max_queued_blocks | int >= lidi_receive_client_queue_size | int
+    fail_msg: >-
+      lidi_receive_max_queued_blocks ({{ lidi_receive_max_queued_blocks }}) must be
+      at least lidi_receive_client_queue_size ({{ lidi_receive_client_queue_size }}),
+      or no transfer can fill its queue.
+    quiet: true
+
 - name: Check the receive buffer size
   tags: [validate]
   ansible.builtin.assert:

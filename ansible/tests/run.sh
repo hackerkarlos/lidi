@@ -359,6 +359,9 @@ in_parallel() {
 }
 
 step "rejected settings, on hosts nothing was installed on"
+# a lidi_home that leads to a directory others use
+for host in low high; do "$host" ln -s /srv /opt/lidi-home; done
+shared_before=$(for host in low high; do "$host" stat -c '%U:%G %a' /srv; done)
 sha=0000000000000000000000000000000000000000000000000000000000000000
 src='{"lidi_install_method": "source"}'
 # Host variables for one side only, to make the two sides differ.
@@ -438,6 +441,23 @@ check peer-range "high: lidi_receive_from must end in a port" --limit lidi_send 
 check peer-send "low: lidi_send_to must end in a port" --limit lidi_receive -e '{"lidi_send_to": "10.250.7.2"}'
 # only the receiver's value is wrong: its own check says so
 check receive-port "lidi_receive_from must be <IPv4 address or host name>:<port>" -e '{"lidi_receive_from": "10.250.7.2:65536"}'
+# a home that is not lidi's own would get another owner and mode
+own="lidi_home must be a directory of lidi's own, not a symlink"
+check home-shared "$own" -e lidi_home=/srv
+check home-link "$own" -e lidi_home=/opt/lidi-home
+check home-file "$own" -e lidi_home=/etc/hostname
+check home-root "lidi_user must not be root" -e lidi_user=root
+# one packet more than a block may hold at the default mtu: 1466 of 1464 bytes
+check block-symbols "lidi_block_bytes (2146224) must hold from 1 to 1465 packets" -e '{"lidi_block_bytes": 2146224}'
+for name in max_queued_blocks dispatch_queue_size clients_queue_size; do
+    check "zero-$name" "lidi_receive_$name must be a whole number above 0" -e "{\"lidi_receive_$name\": 0}"
+done
+check queued-below "lidi_receive_max_queued_blocks (1023) must be at least lidi_receive_client_queue_size (1024)" \
+    -e '{"lidi_receive_max_queued_blocks": 1023}'
+check abort-default-reset "lidi_receive_abort_timeout (2) must be above the reset timeout (2)" \
+    -e '{"lidi_receive_abort_timeout": 2}'
+check abort-reset "lidi_receive_abort_timeout (60) must be above the reset timeout (60)" \
+    -e '{"lidi_receive_reset_timeout": 60}'
 check port-differs "LOW and HIGH differ" -e '{"lidi_receive_from": "10.250.7.2:6001"}'
 check block-differs "LOW and HIGH differ" -i tests/inventory.yml -i /work/override/block.yml --limit lidi_send
 check mtu-differs "LOW and HIGH differ" -i tests/inventory.yml -i /work/override/mtu.yml --limit lidi_receive
@@ -456,7 +476,15 @@ untouched() {
 }
 untouched low
 untouched high
+[ "$(for host in low high; do "$host" stat -c '%U:%G %a' /srv; done)" = "$shared_before" ] \
+    || fail "a rejected play changed the owner or mode of /srv"
 ok "no user, file, service or sysctl was created"
+
+docker exec --workdir /work/ansible "$CTL" ansible-playbook -i tests/inventory.yml -e @/work/checksums.json \
+    -e '{"lidi_block_bytes": 2146223, "lidi_receive_max_queued_blocks": 1024, "lidi_receive_abort_timeout": 3}' \
+    --tags validate site.yml >"$TMP/limits.log" 2>&1 \
+    || { cat "$TMP/limits.log"; fail "settings at their limits were rejected"; }
+ok "the largest block, the smallest block limit and the shortest abort timeout are accepted"
 
 # The copy itself refuses a binary that does not have the expected SHA-256, also
 # when the early check did not see it: here the install tasks run without it.
@@ -504,7 +532,9 @@ for pair in "low send" "high receive"; do
         || fail "lidi-$side was started more than once by the first run"
 done
 services_ready
-ok "both services are installed and running"
+grep -qF 'dispatch=128 clients=256 client=1024 max_queued_blocks=3200' \
+    <<<"$(high journalctl --no-pager -u lidi-receive)" || fail "lidi-receive does not run with the queue limits"
+ok "both services are installed and running, the receiver with its queue limits"
 
 step "second run"
 second_run_unchanged second
@@ -617,6 +647,7 @@ else
         runs "$host" "lidi-$side" "/usr/local/bin/diode-$side" \
             || fail "lidi-$side does not run diode-$side"
     done
+    versions '2\.'
     transfer "on 2.1.1"
 
     step "upgrade from 2.1.1 to v3.1"
@@ -632,6 +663,7 @@ else
     done
     high grep -qx "net.core.rmem_max = $DEFAULT_RMEM" /etc/sysctl.d/60-lidi.conf || fail "sysctl after upgrade"
     ! high grep -q udp_ /etc/sysctl.d/60-lidi.conf || fail "2.1.1 sysctls left in the drop-in"
+    versions '3\.1\.'
     transfer "on v3.1 again"
     second_run_unchanged upgrade-second
 fi
@@ -646,5 +678,3 @@ if [ "${LIDI_SKIP_ROLLBACK:-}" = 1 ]; then
 else
     VERDICT="all checks passed"
 fi
-    versions '2\.'
-    versions '3\.1\.'

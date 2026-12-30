@@ -259,7 +259,7 @@ journalctl -u lidi-send | grep -E 'client [0-9a-f]+: error'          # LOW
 Then see whether `LidiBlocksLost` or `LidiClientQueueFull` fires too.
 
 **Fix:** remove the cause (consumer down, slow or closing; source broken off;
-link loss), then **send the transfer again from the source**. lidi does not
+link loss; a queue limit, see `LidiClientQueueFull`), then **send the transfer again from the source**. lidi does not
 repeat it. A consumer that pauses longer than `abort_timeout` needs a longer
 `lidi_receive_abort_timeout`.
 
@@ -304,11 +304,14 @@ nothing else.
 - the consumer is down or closed the connection. This raises the counter only
   sometimes; `LidiTransfersAborted` fires either way;
 - the transfer is for an endpoint that `lidi-receive` is not configured with.
+- the blocks of all transfers together reached `max_queued_blocks`. The transfer
+  that failed can be another than the slow one;
 
 **First check:** `journalctl -u lidi-receive | grep -E 'client |invalid endpoint'`.
 
 **Fix:** restore or speed up the consumer. For short slow spells raise
-`lidi_receive_client_queue_size` (it costs memory, see `ansible/README.md`).
+`lidi_receive_client_queue_size` or `lidi_receive_max_queued_blocks` (they cost
+memory, see `ansible/README.md`).
 For `invalid endpoint`, give the receiver's `to` one entry for each of the
 sender's `from`. Then send the transfer again.
 
@@ -317,9 +320,14 @@ sender's `from`. Then send the transfer again.
 - **A failed transfer is not repeated.** The link is one-way: the source must
   send it again. `lidi-send` can report "finished" for a transfer that
   `lidi-receive` aborted, so check on HIGH.
-- **`abort_timeout` must be longer than the longest pause** of a consumer, and
-  of a source. The playbook sets 60 s. Without it, a transfer whose end was
-  lost stays active.
+- **Set `abort_timeout` on every production receiver**, longer than the longest
+  pause of a consumer and of a source, and longer than `reset_timeout`. The
+  playbook sets 60 s. Without it, a transfer whose end was lost stays open (see
+  [`SECURITY.md`](../SECURITY.md)).
+- **Transfers that wait are limited.** The playbook sets `clients_queue_size`:
+  beyond it a new transfer is rejected, and `LidiTransfersAborted` fires (memory
+  and limits: `ansible/README.md`). By hand, set it with `max_queued_blocks` and
+  `dispatch_queue_size`; all three are unlimited by default.
 - **`mtu`, `block`, `repair` and `ports` are changed on both sides together.**
   A different `repair` raises no heartbeat alert: compare `lidi_info`.
 - Unix sockets have no reset, and UDP packets are not authenticated: see
