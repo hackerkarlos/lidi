@@ -225,7 +225,20 @@ On the receiver side, the internal pipeline queues can be bounded to limit memor
    --client-queue-size <nb>     Maximum number of RaptorQ blocks buffered per client
    --reblock-queue-size <nb>    Maximum items in the reblock pipeline queue
    --dispatch-queue-size <nb>   Maximum items in the dispatch pipeline queue
-   --clients-queue-size <nb>    Maximum items in the clients pipeline queue
+   --clients-queue-size <nb>    Maximum number of transfers that wait for a worker
+   --max-queued-blocks <nb>     Maximum number of decoded blocks that wait for all clients together
+
+A transfer whose block finds no place in the client queue, or among the ``max-queued-blocks``, is aborted: the connection to its client is reset, and its waiting blocks are dropped. The other transfers go on. A transfer that finds no place in the clients queue is aborted without connecting to its client.
+
+``--max-queued-blocks`` counts every decoded block from the moment it is assigned to a transfer until it is written to the client, including those of transfers that wait for a worker or for their start. With it, a client that stops reading cannot make the receiver use more and more memory, however many transfers there are. The block that finds no place can also belong to a transfer that is not the cause: set it well above what the clients normally leave waiting, and set ``--abort-timeout`` too, because a transfer that has arrived in full keeps its blocks until its client has read them or is given up.
+
+With ``--max-queued-blocks`` and ``--dispatch-queue-size`` set, the decoded blocks in memory are at most:
+
+.. code-block:: none
+
+   max-queued-blocks + dispatch-queue-size + 17 * number of ports + 2 * number of transfers
+
+Each takes ``--block`` bytes. The number of transfers is at most ``max-clients`` + ``clients-queue-size``, if the latter is set. The packets of blocks not yet decoded come on top: usually one or two blocks for each port, at most 128, and what waits in the reblock queue.
 
 Heartbeat
 ---------

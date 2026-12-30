@@ -1,5 +1,6 @@
 //! Blocks that wait for the start of their transfer, which another port may still bring
 
+use crate::places;
 use lidi_protocol as protocol;
 use std::{
     collections::HashMap,
@@ -7,13 +8,15 @@ use std::{
 };
 
 pub type Queue = (
-    crossbeam_channel::Sender<protocol::Block>,
-    crossbeam_channel::Receiver<protocol::Block>,
+    crossbeam_channel::Sender<places::QueuedBlock>,
+    crossbeam_channel::Receiver<places::QueuedBlock>,
 );
 
-struct Pending {
+pub struct Pending {
     since: Instant,
-    queue: Queue,
+    pub queue: Queue,
+    /// Whether the queue has the end of the transfer.
+    pub ended: bool,
 }
 
 /// The transfers that wait for their start.
@@ -35,14 +38,17 @@ impl PendingStarts {
     /// the queue is full, the transfer no longer waits and its blocks are dropped.
     pub fn add(
         &mut self,
-        block: protocol::Block,
+        block: places::QueuedBlock,
         new_queue: impl FnOnce() -> Queue,
-    ) -> Result<(), crossbeam_channel::TrySendError<protocol::Block>> {
+    ) -> Result<(), crossbeam_channel::TrySendError<places::QueuedBlock>> {
         let client_id = block.client_id();
+        let is_end = matches!(block.block_type(), Ok(protocol::BlockType::End));
         let pending = self.transfers.entry(client_id).or_insert_with(|| Pending {
             since: Instant::now(),
             queue: new_queue(),
+            ended: false,
         });
+        pending.ended |= is_end;
         let added = pending.queue.0.try_send(block);
         if added.is_err() {
             self.transfers.remove(&client_id);
@@ -51,11 +57,11 @@ impl PendingStarts {
         added
     }
 
-    /// The queue of transfer `client_id`, which no longer waits.
-    pub fn take(&mut self, client_id: protocol::ClientId) -> Option<Queue> {
+    /// Transfer `client_id`, which no longer waits.
+    pub fn take(&mut self, client_id: protocol::ClientId) -> Option<Pending> {
         let pending = self.transfers.remove(&client_id);
         self.report();
-        pending.map(|pending| pending.queue)
+        pending
     }
 
     /// When the first of the transfers has waited too long.

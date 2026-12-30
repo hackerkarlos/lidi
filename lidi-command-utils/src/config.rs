@@ -526,10 +526,18 @@ pub struct Receive {
         feature = "command-line",
         clap(
             long,
-            help = "Maximum items in to_clients pipeline queue (0 means unbounded)"
+            help = "Maximum number of transfers that wait for a worker; one more is aborted (0 means unbounded)"
         )
     )]
     clients_queue_size: Option<usize>,
+    #[cfg_attr(
+        feature = "command-line",
+        clap(
+            long,
+            help = "Maximum number of decoded blocks that wait for all clients together; one more aborts its transfer (0 means unbounded)"
+        )
+    )]
+    max_queued_blocks: Option<usize>,
     #[cfg_attr(
         feature = "command-line",
         clap(
@@ -603,10 +611,18 @@ impl Receive {
         self.dispatch_queue_size.unwrap_or(0)
     }
 
-    /// Maximum items in the clients pipeline queue (`0` means unbounded).
+    /// Maximum number of transfers that wait for a worker (`0` means unbounded). One more is
+    /// aborted.
     #[must_use]
     pub fn clients_queue_size(&self) -> usize {
         self.clients_queue_size.unwrap_or(0)
+    }
+
+    /// Maximum number of decoded blocks that wait for all clients together, in whatever queue
+    /// (`0` means unbounded). A transfer whose block would exceed it is aborted.
+    #[must_use]
+    pub fn max_queued_blocks(&self) -> usize {
+        self.max_queued_blocks.unwrap_or(0)
     }
 
     /// Duration without UDP packets before the `RaptorQ` internal state is reset, or the default

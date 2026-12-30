@@ -100,6 +100,8 @@
 - `lidi-send` starts `max_clients` server worker threads, each waiting on the bounded `for_server` channel
 - `lidi-receive` dispatch worker routes blocks to active clients via a `HashMap<ClientId, Sender<Block>>`
 - A `Start` block creates a new per-client channel; `End` or `Abort` closes it
+- `max_queued_blocks` (default: 0, no limit) limits the decoded blocks that wait for all clients together, wherever they wait. A block that would exceed it aborts its transfer, whose waiting blocks are dropped at once, also if no worker has taken it yet. When a lost block or a new session aborts transfers, their waiting blocks are dropped too, except those of a transfer whose `End` has arrived
+- `clients_queue_size` (default: 0, no limit) limits the transfers that wait for a worker. One more is rejected, and counts as started and aborted. The dispatch worker never waits for a client or a worker
 
 ---
 
@@ -264,7 +266,7 @@ Example: `tcp[hash=true]:127.0.0.1:4000`
 
 **Sender metrics:** `lidi_send_block_recycler_len` (gauge), `lidi_send_udp_queue_len` (gauge), `lidi_send_udp_packets` (counter), `lidi_error_udp_packets` (counter)
 
-**Receiver metrics:** `lidi_receive_reblock_queue_len`, `lidi_receive_decode_queue_len`, `lidi_receive_dispatch_queue_len` (gauges), `lidi_receive_blocks_reassembled`, `lidi_receive_blocks_lost`, `lidi_receive_blocks_decode_failed`, `lidi_receive_blocks_decoded`, `lidi_receive_heartbeat_missed`, `lidi_receive_client_queue_full`, `lidi_receive_packets_ignored`, `lidi_receive_blocks_for_inactive_client` (counters), `lidi_receive_udp_packets` (counter), `lidi_receive_decode_with_n_packets` (histogram)
+**Receiver metrics:** `lidi_receive_reblock_queue_len`, `lidi_receive_decode_queue_len`, `lidi_receive_dispatch_queue_len`, `lidi_receive_queued_blocks` (gauges), `lidi_receive_blocks_reassembled`, `lidi_receive_blocks_lost`, `lidi_receive_blocks_decode_failed`, `lidi_receive_blocks_decoded`, `lidi_receive_heartbeat_missed`, `lidi_receive_client_queue_full`, `lidi_receive_packets_ignored`, `lidi_receive_blocks_for_inactive_client` (counters), `lidi_receive_udp_packets` (counter), `lidi_receive_decode_with_n_packets` (histogram)
 
 **Compilation feature:** `prometheus`
 

@@ -52,6 +52,7 @@ On lidi-receive:
 
 - A consumer that cannot be reached gives a started and aborted transfer.
 - So does a transfer for an endpoint that lidi-receive is not configured with.
+- So does a transfer rejected because `clients_queue_size` transfers already wait for a worker.
 - So does a transfer whose start never arrives, once its data is given up: after `abort_timeout`
   (without it, only when a block is lost, its queue is full or `lidi-send` starts a new session).
   Until then `lidi_receive_pending_start_count` shows it.
@@ -302,19 +303,42 @@ packets kept coming (see `lidi_receive_blocks_decode_failed`).
 
 **Type:** Counter
 
-**Description:** Total number of times a client's decode queue reached capacity.
+**Description:** Total number of blocks that found no place on the way to their client: its queue
+was full (`client_queue_size`), or too many blocks waited for all clients together
+(`max_queued_blocks`). The log says which.
 
 **Units:** Events
 
 **Interpretation:**
-- Increments when incoming blocks exceed `queue_size` limit per client
-- Indicates receiver buffer overflow or slow TCP output path
-- Causes packet loss if queue is full and packets dropped
+- Each one aborts its transfer. The later blocks of that transfer are ignored, and not counted
+- Also counts blocks for a client that has just stopped, such as one that closed its connection
+- Indicates a consumer that is too slow or does not read
 
 **Usage:**
-- Alert if queue_full occurs (indicates backpressure)
-- Monitor for TCP output bottleneck
-- Tune `queue_size` parameter
+- Alert on any increment
+- Look for the slow consumer: with `max_queued_blocks`, the transfer that failed can be another one
+- Tune `client_queue_size`, `max_queued_blocks` and `abort_timeout`
+
+---
+
+### Gauge: `lidi_receive_queued_blocks`
+
+**Type:** Gauge
+
+**Description:** Current number of decoded blocks that wait for all clients together, in whatever
+queue, those being written included. This is what `max_queued_blocks` limits. Updated every second,
+for the first time one second after start.
+
+**Units:** Blocks
+
+**Interpretation:**
+- Near 0 at rest
+- Each takes the configured `block` size of memory
+- Can exceed `max_queued_blocks` by the blocks that end transfers
+
+**Usage:**
+- Compare with `max_queued_blocks`: near it, transfers are about to fail
+- Choose `max_queued_blocks` well above the values seen in normal use
 
 ---
 

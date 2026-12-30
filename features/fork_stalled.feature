@@ -41,6 +41,7 @@ Feature: A consumer that stops reading does not hold its worker for ever
     Given a diode to a TCP consumer that holds its first 2 connections, with an abort timeout of 5 seconds, 2 clients at a time and a queue of 1
     When 2 sources each send 8 MB to the held connections
     And 2 more sources each send a transfer
-    Then the dispatcher of lidi-receive is blocked
-    And both later transfers arrive complete
-    And the receiver counts 4 started, 2 finished, 2 aborted and 0 active
+    Then lidi-receive rejects the second of them while the consumers are held
+    And the first of them arrives complete
+    And another transfer arrives complete
+    And the receiver counts 5 started, 2 finished, 3 aborted and 0 active

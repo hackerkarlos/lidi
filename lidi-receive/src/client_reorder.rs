@@ -1,4 +1,4 @@
-use crate::ClientLifecycle;
+use crate::{ClientLifecycle, places};
 use lidi_protocol as protocol;
 use std::collections;
 
@@ -6,8 +6,9 @@ pub fn start<Lifecycle>(
     receiver: &crate::Receiver<Lifecycle>,
     #[allow(unused)] thread_number: u32,
     client_id: protocol::ClientId,
-    recvq: &crossbeam_channel::Receiver<protocol::Block>,
-    to_client: &crossbeam_channel::Sender<protocol::Block>,
+    recvq: &crossbeam_channel::Receiver<places::QueuedBlock>,
+    to_client: &crossbeam_channel::Sender<places::QueuedBlock>,
+    stop: &crossbeam_channel::Receiver<()>,
     hash: bool,
 ) -> Result<(), crate::Error>
 where
@@ -64,7 +65,7 @@ where
         // finally closed and the partial file cleaned up.
         if matches!(block_type, protocol::BlockType::Abort) {
             log::warn!("client {client_id:x}: aborting transfer");
-            to_client.send(block)?;
+            send(to_client, stop, block)?;
             break;
         }
 
@@ -95,7 +96,7 @@ where
 
         log::trace!("client {client_id:x}: payload {} bytes", payload.len());
 
-        to_client.send(block)?;
+        send(to_client, stop, block)?;
 
         if matches!(block_type, protocol::BlockType::End) {
             #[cfg(feature = "hash")]
@@ -112,5 +113,32 @@ where
         expected_sequence_number = expected_sequence_number.wrapping_add(1);
     }
 
+    Ok(())
+}
+
+/// Sends `block` to the client, which can take long to accept it, unless the transfer is given up.
+fn send(
+    to_client: &crossbeam_channel::Sender<places::QueuedBlock>,
+    stop: &crossbeam_channel::Receiver<()>,
+    block: places::QueuedBlock,
+) -> Result<(), crate::Error> {
+    let block = match to_client.try_send(block) {
+        Err(crossbeam_channel::TrySendError::Full(block)) => block,
+        // The client has stopped.
+        Err(crossbeam_channel::TrySendError::Disconnected(_)) => {
+            return Err(crate::Error::SendBlock);
+        }
+        Ok(()) => return Ok(()),
+    };
+    crossbeam_channel::select! {
+        send(to_client, block) -> sent => sent?,
+        recv(stop) -> stopped => {
+            if stopped.is_ok() {
+                return Err(crate::Error::Internal(String::from("transfer given up")));
+            }
+            // Dispatch has finished with this transfer: it can no longer give it up.
+            to_client.send(block)?;
+        }
+    }
     Ok(())
 }

@@ -26,7 +26,7 @@ from features.steps.fork_exit_codes import (
     start,
     wait_for_sender_port,
 )
-from features.steps.fork_metrics import LISTEN, unlabelled
+from features.steps.fork_metrics import LISTEN
 from features.steps.fork_udp_dropper import POLL_INTERVAL
 from features.steps.fork_workers import Holds
 from features.steps.lidi import wait_for_port_bound
@@ -203,22 +203,32 @@ def step_later(context, count):
         send_and_close(context, data)
 
 
-@then('the dispatcher of lidi-receive is blocked')
-def step_blocked(context):
-    # One transfer waits in the queue for a worker; the dispatcher cannot add the next.
-    def blocked():
-        return (unlabelled('receive', 'lidi_receive_clients_queue_len') == 1
-                and unlabelled('receive', 'lidi_receive_dispatch_queue_len') > 0)
-    assert wait_until(blocked, 3), logs(context)
+@then('lidi-receive rejects the second of them while the consumers are held')
+def step_rejected(context):
+    # Clients 0 and 1 have the workers, 2 waits for one: there is no place for 3.
+    message = 'client 3: rejected, 3 transfers are running or waiting'
+    assert wait_until(lambda: message in output(context.receiver), 3), logs(context)
     assert len(context.sink.snapshot()) == 2, logs(context)
     assert 'did not read' not in output(context.receiver), logs(context)
 
 
-@then('both later transfers arrive complete')
-def step_later_arrive(context):
+def assert_only_later(context, expected):
     def later():
-        return [c for c in context.sink.snapshot()[2:] if c.close_kind]
-    assert wait_until(lambda: len(later()) == 2, 2 * SETTLE), logs(context)
-    got = sorted((bytes(c.data), c.close_kind) for c in later())
-    assert got == sorted((data, 'eof') for data in context.later), (
-        f'{[(len(data), kind) for data, kind in got]}\n{logs(context)}')
+        return [(bytes(c.data), c.close_kind) for c in context.sink.snapshot()[2:]]
+    assert wait_until(
+        lambda: len(later()) == len(expected) and all(kind for _, kind in later()),
+        2 * SETTLE), logs(context)
+    assert later() == [(data, 'eof') for data in expected], (
+        f'{[(len(data), kind) for data, kind in later()]}\n{logs(context)}')
+
+
+@then('the first of them arrives complete')
+def step_first_arrives(context):
+    assert_only_later(context, context.later[:1])
+
+
+@then('another transfer arrives complete')
+def step_another(context):
+    data = numbered_records('another', 500_000)
+    send_and_close(context, data)
+    assert_only_later(context, [context.later[0], data])

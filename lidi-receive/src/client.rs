@@ -1,6 +1,6 @@
 //! Worker that writes decoded and reordered messages to client
 
-use crate::ClientLifecycle;
+use crate::{ClientLifecycle, places};
 use lidi_command_utils::config;
 #[cfg(feature = "prometheus")]
 use lidi_command_utils::fork_metrics;
@@ -12,7 +12,7 @@ pub fn start<Lifecycle>(
     endpoint_id: protocol::EndpointId,
     endpoint: &config::Endpoint,
     client_id: protocol::ClientId,
-    for_client: &crossbeam_channel::Receiver<protocol::Block>,
+    for_client: &crossbeam_channel::Receiver<places::QueuedBlock>,
 ) -> Result<bool, crate::Error>
 where
     Lifecycle: ClientLifecycle,
@@ -57,7 +57,7 @@ where
 fn forward(
     client: &mut dyn crate::Client,
     flush: bool,
-    for_client: &crossbeam_channel::Receiver<protocol::Block>,
+    for_client: &crossbeam_channel::Receiver<places::QueuedBlock>,
 ) -> Result<bool, crate::Error> {
     // Before the first byte, so that no part of the transfer can end normally, even if this
     // process dies.

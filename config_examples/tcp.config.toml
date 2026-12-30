@@ -23,6 +23,7 @@ client_queue_size = 4096
 reblock_queue_size = 0
 dispatch_queue_size = 0
 clients_queue_size = 0
+max_queued_blocks = 0
 reset_timeout = 2
 abort_timeout = 60
 prometheus_listen = "127.0.0.1:9002"

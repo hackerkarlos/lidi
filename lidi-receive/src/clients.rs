@@ -14,7 +14,21 @@ where
     Lifecycle: ClientLifecycle,
 {
     loop {
-        let (endpoint_id, client_id, transfer_number, recvq) = receiver.for_clients.recv()?;
+        let crate::Transfer {
+            endpoint_id,
+            client_id,
+            number: transfer_number,
+            recvq,
+            stop,
+            place: _place,
+        } = receiver.for_clients.recv()?;
+
+        // Else blocks would still be queued for a transfer that has ended.
+        if let Some(mut transfer) = receiver.active_transfers.get_mut(&client_id)
+            && transfer.number == transfer_number
+        {
+            transfer.waiting = None;
+        }
 
         let Some(endpoint) = receiver.config.to.get(usize::from(endpoint_id.value())) else {
             log::error!("{}", protocol::Error::InvalidEndpoint(endpoint_id,));
@@ -27,9 +41,14 @@ where
         let mut failed = false;
 
         thread::scope(|scope| {
-            let (to_client, for_client) = recvq
-                .capacity()
-                .map_or_else(crossbeam_channel::unbounded, crossbeam_channel::bounded);
+            let (to_client, for_client) = if 0 < receiver.block_places.limit() {
+                // What waits here cannot be freed while the client is stalled.
+                crossbeam_channel::bounded(1)
+            } else {
+                recvq
+                    .capacity()
+                    .map_or_else(crossbeam_channel::unbounded, crossbeam_channel::bounded)
+            };
 
             thread::Builder::new()
                 .name(format!("reorder_{thread_number}"))
@@ -40,6 +59,7 @@ where
                         client_id,
                         &recvq,
                         &to_client,
+                        &stop,
                         endpoint.options().hash,
                     ) {
                         log::error!("client {client_id:x} reorder error: {e}");
@@ -110,7 +130,17 @@ mod tests {
         let failed = dashmap::DashSet::new();
         if let Some(number) = active_number {
             let (sendq, _) = crossbeam_channel::unbounded();
-            active.insert(CLIENT, ActiveTransfer { number, sendq });
+            let (stop, _) = crossbeam_channel::bounded(1);
+            active.insert(
+                CLIENT,
+                ActiveTransfer {
+                    number,
+                    sendq,
+                    ended: false,
+                    waiting: None,
+                    stop,
+                },
+            );
         }
 
         release(&active, &failed, CLIENT, 1, has_failed);

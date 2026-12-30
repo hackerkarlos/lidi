@@ -44,6 +44,7 @@ mod client_reorder;
 mod clients;
 mod dispatch;
 mod pending;
+mod places;
 mod reblock;
 mod socket;
 mod throttle;
@@ -111,30 +112,14 @@ impl From<crossbeam_channel::SendError<dispatch::Message>> for Error {
     }
 }
 
-impl From<crossbeam_channel::SendError<protocol::Block>> for Error {
-    fn from(_: crossbeam_channel::SendError<protocol::Block>) -> Self {
+impl From<crossbeam_channel::SendError<places::QueuedBlock>> for Error {
+    fn from(_: crossbeam_channel::SendError<places::QueuedBlock>) -> Self {
         Self::SendBlock
     }
 }
 
-impl
-    From<
-        crossbeam_channel::SendError<(
-            protocol::EndpointId,
-            protocol::ClientId,
-            u64,
-            crossbeam_channel::Receiver<protocol::Block>,
-        )>,
-    > for Error
-{
-    fn from(
-        _: crossbeam_channel::SendError<(
-            protocol::EndpointId,
-            protocol::ClientId,
-            u64,
-            crossbeam_channel::Receiver<protocol::Block>,
-        )>,
-    ) -> Self {
+impl From<crossbeam_channel::SendError<Transfer>> for Error {
+    fn from(_: crossbeam_channel::SendError<Transfer>) -> Self {
         Self::SendClients
     }
 }
@@ -169,7 +154,42 @@ impl From<tls::Error> for Error {
 struct ActiveTransfer {
     /// Tells it apart from a later transfer with the same client id.
     number: u64,
-    sendq: crossbeam_channel::Sender<protocol::Block>,
+    sendq: crossbeam_channel::Sender<places::QueuedBlock>,
+    /// Whether the end of the transfer was queued.
+    ended: bool,
+    /// The other end of `sendq`, until a worker takes the transfer. Only with a limit of the
+    /// waiting blocks.
+    waiting: Option<crossbeam_channel::Receiver<places::QueuedBlock>>,
+    /// Tells the worker that the transfer was given up.
+    stop: crossbeam_channel::Sender<()>,
+}
+
+impl ActiveTransfer {
+    /// Frees the blocks that wait for a transfer given up, which can wait for long if its
+    /// consumer does not read. Without a limit, what has arrived is still delivered before the
+    /// transfer fails.
+    fn free_blocks(&self, places: &places::Places) {
+        if places.limit() == 0 {
+            return;
+        }
+        if let Some(waiting) = self.waiting.as_ref() {
+            waiting.try_iter().for_each(drop);
+        }
+        // If this is full, the worker has been told already.
+        let _ = self.stop.try_send(());
+    }
+}
+
+/// A transfer on its way to a worker.
+struct Transfer {
+    endpoint_id: protocol::EndpointId,
+    client_id: protocol::ClientId,
+    number: u64,
+    recvq: crossbeam_channel::Receiver<places::QueuedBlock>,
+    /// Receives once the transfer is given up.
+    stop: crossbeam_channel::Receiver<()>,
+    /// Kept until the transfer has ended.
+    place: places::Place,
 }
 
 struct Config {
@@ -188,6 +208,8 @@ struct Config {
     reblock_queue_size: usize,
     dispatch_queue_size: usize,
     clients_queue_size: usize,
+    // Decoded blocks waiting for all clients together (0 = unbounded).
+    max_queued_blocks: usize,
     mode: config::Mode,
     #[cfg(feature = "prometheus")]
     prometheus_listen: Option<net::SocketAddr>,
@@ -236,6 +258,7 @@ impl From<&config::ReceiveConfig> for Config {
             reblock_queue_size: config.receive.reblock_queue_size(),
             dispatch_queue_size: config.receive.dispatch_queue_size(),
             clients_queue_size: config.receive.clients_queue_size(),
+            max_queued_blocks: config.receive.max_queued_blocks(),
             mode,
             #[cfg(feature = "prometheus")]
             prometheus_listen: config.receive.prometheus_listen(),
@@ -266,18 +289,12 @@ where
     packet_vec_recycler: crossbeam_deque::Injector<Vec<raptorq::EncodingPacket>>,
     to_dispatch: crossbeam_channel::Sender<dispatch::Message>,
     for_dispatch: crossbeam_channel::Receiver<dispatch::Message>,
-    to_clients: crossbeam_channel::Sender<(
-        protocol::EndpointId,
-        protocol::ClientId,
-        u64,
-        crossbeam_channel::Receiver<protocol::Block>,
-    )>,
-    for_clients: crossbeam_channel::Receiver<(
-        protocol::EndpointId,
-        protocol::ClientId,
-        u64,
-        crossbeam_channel::Receiver<protocol::Block>,
-    )>,
+    to_clients: crossbeam_channel::Sender<Transfer>,
+    for_clients: crossbeam_channel::Receiver<Transfer>,
+    // Of the blocks between dispatch and the consumers.
+    block_places: places::Places,
+    // Of the transfers that wait for a worker or have one.
+    transfer_places: places::Places,
     active_transfers: dashmap::DashMap<protocol::ClientId, ActiveTransfer>,
     failed_transfers: dashmap::DashSet<protocol::ClientId>,
     #[cfg(feature = "prometheus")]
@@ -396,6 +413,8 @@ where
             metrics::gauge!("lidi_receive_dispatch_queue_len").set(self.for_dispatch.len() as f64);
             metrics::gauge!("lidi_receive_clients_queue_len").set(self.for_clients.len() as f64);
 
+            metrics::gauge!("lidi_receive_queued_blocks").set(self.block_places.taken() as f64);
+
             metrics::gauge!("lidi_receive_active_transfers_len")
                 .set(self.active_transfers.len() as f64);
 
@@ -431,10 +450,16 @@ where
             0 => crossbeam_channel::unbounded(),
             n => crossbeam_channel::bounded(n),
         };
-        let (to_clients, for_clients) = match config.clients_queue_size {
-            0 => crossbeam_channel::unbounded(),
-            n => crossbeam_channel::bounded(n),
-        };
+        // Never full, so that dispatch is never blocked: `transfer_places` has the limit.
+        let (to_clients, for_clients) = crossbeam_channel::unbounded();
+        let block_places = places::Places::new(config.max_queued_blocks);
+        let transfer_places = places::Places::new(match config.clients_queue_size {
+            0 => 0,
+            n => n.saturating_add(
+                usize::try_from(config.max_clients)
+                    .map_err(|e| Error::Internal(format!("max_clients: {e}")))?,
+            ),
+        });
 
         Ok(Self {
             config,
@@ -448,6 +473,8 @@ where
             for_dispatch,
             to_clients,
             for_clients,
+            block_places,
+            transfer_places,
             active_transfers: dashmap::DashMap::new(),
             failed_transfers: dashmap::DashSet::new(),
             #[cfg(feature = "prometheus")]
@@ -474,11 +501,12 @@ where
         log::info!("sending to {:?}", self.config.to);
 
         log::info!(
-            "queue sizes: reblock={} dispatch={} clients={} client={}",
+            "queue sizes: reblock={} dispatch={} clients={} client={} max_queued_blocks={}",
             self.config.reblock_queue_size,
             self.config.dispatch_queue_size,
             self.config.clients_queue_size,
             self.config.client_queue_size,
+            self.config.max_queued_blocks,
         );
 
         log::info!(
