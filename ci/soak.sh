@@ -10,6 +10,8 @@
 #   ci/soak.sh remove                              delete the container and its results
 #
 # SOAK_NAME (default lidi-soak) names the container and the volume with the results.
+# start refuses to build when Docker's disk has too little room (SOAK_IMAGE_FREE_GB, 6,
+# before the image and SOAK_BUILD_FREE_GB, 4, before the release build).
 # Runs on Linux with Docker. Once started it needs neither this shell nor this checkout.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -17,6 +19,23 @@ cd "$(dirname "$0")/.."
 NAME=${SOAK_NAME:-lidi-soak}
 # The image and the cargo volumes of ci/test-docker.sh.
 ID=lidi-test-$(pwd -P | cksum | cut -d' ' -f1)
+
+# The free space, in KiB, of the disk that holds Docker's images and volumes, which may be
+# inside a VM: seen from a container of an image the test image is built from anyway.
+docker_free_kib() {
+    local image
+    image=$(sed -n 's/^FROM \(debian:[^ ]*\).*/\1/p' ci/test.Dockerfile)
+    docker run --rm --network none "$image" df -Pk / | awk 'NR == 2 { print $4 }'
+}
+
+require_free() {
+    local need=$1 before=$2 free
+    free=$(docker_free_kib)
+    if ! [ "$free" -ge "$((need * 1024 * 1024))" ]; then
+        echo "soak: ${free:-unknown} KiB free on Docker's disk, $need GiB wanted before $before" >&2
+        exit 1
+    fi
+}
 
 image_of_container() {
     docker inspect --format '{{.Config.Image}}' "$NAME"
@@ -35,7 +54,9 @@ start() {
     fi
 
     mkdir -p target
+    require_free "${SOAK_IMAGE_FREE_GB:-6}" 'the image build'
     docker build --quiet --tag "$ID" --file ci/test.Dockerfile ci >/dev/null
+    require_free "${SOAK_BUILD_FREE_GB:-4}" 'the release build'
     # The build the ansible playbook does: release, default features, the lock file.
     docker run --rm --init \
         --volume "$PWD:/src:ro" \
@@ -59,7 +80,7 @@ start() {
         --cpus 4 --memory 3g --memory-swap 3g --pids-limit 512 \
         --log-opt max-size=5m --log-opt max-file=2 \
         --volume "$NAME:/soak" \
-        "$ID" timeout --kill-after=60 "$((duration + 900))" \
+        "$ID" timeout --kill-after=600 "$((duration + 900))" \
         python3 -B /soak/soak.py --results /soak/results --bin /soak \
         --duration "$duration" --interval "$interval" "$@" >/dev/null
     sleep 5
@@ -119,7 +140,7 @@ case ${1:-} in
         docker volume rm "$NAME" >/dev/null 2>&1 || true
         ;;
     *)
-        sed -n '2,13p' "$0" >&2
+        sed -n '2,15p' "$0" >&2
         exit 2
         ;;
 esac

@@ -128,15 +128,40 @@ def check_samples(config, samples, problems):
 
 
 def loss_increments(samples):
-    """(from, to, count) for each pair of samples between which a loss counter rose."""
+    """(from, to, blocks) for each pair of samples between which a loss counter rose.
+
+    lidi-receive can count one block in both of its counters, so the larger rise of the two is
+    taken; datagrams that lidi-send could not send add to it."""
     increments = []
-    previous_time, previous = 0, 0
+    previous_time, previous = 0, dict.fromkeys(LOSS_COUNTERS, 0)
     for sample in samples:
-        total = sum(sample[role][name] for role, name in LOSS_COUNTERS)
-        if total > previous:
-            increments.append((previous_time, sample['t'], total - previous))
-        previous_time, previous = sample['t'], total
+        now = {(role, name): sample[role][name] for role, name in LOSS_COUNTERS}
+        rise = {key: max(0, now[key] - previous[key]) for key in LOSS_COUNTERS}
+        blocks = (max(rise['receive', 'blocks_lost'], rise['receive', 'decode_failed'])
+                  + rise['send', 'udp_errors'])
+        if blocks:
+            increments.append((previous_time, sample['t'], blocks))
+        previous_time, previous = sample['t'], now
     return increments
+
+
+def unexplained(events, increments):
+    """The events that no loss explains. An event is (earliest, latest, what): a loss that
+    explains it happened between those times. A lost block explains at most the two transfers
+    that can be under way, and each explanation is used once.
+
+    Served by latest time, each from the oldest loss with room left, which explains as many
+    events as any other choice would."""
+    room = [2 * blocks for _, _, blocks in increments]
+    left = []
+    for earliest, latest, what in sorted(events, key=lambda event: event[1]):
+        for number, (since, to, _) in enumerate(increments):
+            if room[number] and to >= earliest and since <= latest:
+                room[number] -= 1
+                break
+        else:
+            left.append(what)
+    return left
 
 
 def check_transfers(config, transfers, samples, problems):
@@ -150,11 +175,12 @@ def check_transfers(config, transfers, samples, problems):
         else:
             received[key].append(record)
 
-    complete, aborted, missing = [], [], []
+    complete, resets, nameless, missing = [], [], [], []
     for record in unidentified:
-        # A reset before the 32 bytes that name a transfer is an abort like any other.
+        # A reset before the 32 bytes that name a transfer is an abort like any other. soak.py
+        # sets bad_offset unless what did arrive begins a transfer that was under way.
         if record['end'] == 'reset' and record['bad_offset'] is None:
-            aborted.append(record)
+            nameless.append(record)
         else:
             problems.append(f'WRONG DATA: a connection carried unknown data: {record}')
     for key, records in received.items():
@@ -172,7 +198,7 @@ def check_transfers(config, transfers, samples, problems):
             elif record['end'] == 'eof':
                 complete.append((key, source, record))
             elif record['end'] == 'reset':
-                aborted.append(record)
+                resets.append(record)
             else:
                 problems.append(f'transfer {key} ended with {record["end"]!r}')
     for key, source in sent.items():
@@ -180,38 +206,41 @@ def check_transfers(config, transfers, samples, problems):
             problems.append(f'could not send transfer {key}: {source["error"]}')
         elif key not in received:
             missing.append(source)
-    # Each unnamed reset stands for one transfer that left no other trace.
-    unexplained_missing = missing[len([r for r in aborted if r['client'] is None]):]
+
+    window = 3 * config['interval']
+    abort_window = config['abort_timeout'] + window
+    # A reset that names no transfer stands for the latest one that was under way and that
+    # nothing else accounts for. What is left after that is missing.
+    for record in sorted(nameless, key=lambda r: r['t']):
+        under_way = [s for s in missing if s['start'] <= record['t'] + window
+                     and s['t'] >= record['t'] - abort_window]
+        if under_way:
+            missing.remove(max(under_way, key=lambda s: s['start']))
+        else:
+            problems.append(f'a reset stands for no transfer that was under way: {record}')
+    aborted = resets + nameless
 
     increments = loss_increments(samples)
-    window = 3 * config['interval']
-
-    def explained(t):
-        return any(to >= t - config['abort_timeout'] - window and since <= t + window
-                   for since, to, _ in increments)
-
-    for record in aborted:
-        if not explained(record['t']):
-            problems.append(f'no loss counter rose near the abort at {record["t"]} s: {record}')
-    for source in unexplained_missing:
-        if not explained(source['t']):
-            problems.append(f'transfer ({source["client"]}, {source["n"]}) never reached the '
-                            'consumer and no loss counter rose near it')
-    lost = sum(count for _, _, count in increments)
-    # A lost block aborts at most the two transfers under way.
-    if len(aborted) + len(unexplained_missing) > 2 * lost:
-        problems.append(f'no loss counter accounts for {len(aborted)} aborted and '
-                        f'{len(unexplained_missing)} missing transfers: {lost} blocks lost')
+    events = [(r['t'] - abort_window, r['t'] + window,
+               f'no loss counter rose near the abort at {r["t"]} s: {r}') for r in aborted]
+    events += [(s['start'] - window, s['t'] + window,
+                f'transfer ({s["client"]}, {s["n"]}) never reached the consumer and no loss '
+                'counter rose near it that is not used up') for s in missing]
+    problems.extend(unexplained(events, increments))
 
     check_coverage(config, complete, problems)
     check_load(config, complete, problems)
     if samples:
-        check_counters(samples[-1], sent, complete, aborted, problems)
-    return {'sent': len(sent), 'complete': len(complete), 'aborted': len(aborted),
-            'missing': len(missing), 'lost_blocks': lost,
-            'complete_bytes': sum(source['size'] for _, source, _ in complete),
-            'largest': max((source['size'] for _, source, _ in complete), default=0),
-            'smallest': min((source['size'] for _, source, _ in complete), default=0)}
+        check_counters(samples[-1], sent, complete, aborted, missing, problems)
+    summary = {'sent': len(sent), 'complete': len(complete), 'aborted': len(aborted),
+               'missing': len(missing), 'lost_blocks': sum(n for _, _, n in increments),
+               'complete_bytes': sum(source['size'] for _, source, _ in complete),
+               'largest': max((source['size'] for _, source, _ in complete), default=0),
+               'smallest': min((source['size'] for _, source, _ in complete), default=0)}
+    for source in missing:
+        summary[f'missing ({source["client"]}, {source["n"]})'] = (
+            f'{source["size"]} bytes, sent from {source["start"]} to {source["t"]} s')
+    return summary
 
 
 def check_coverage(config, complete, problems):
@@ -240,7 +269,7 @@ def check_load(config, complete, problems):
                         'the load was far below the configured rate')
 
 
-def check_counters(last, sent, complete, aborted, problems):
+def check_counters(last, sent, complete, aborted, missing, problems):
     for role in ROLES:
         side = last[role]
         if side['started'] != side['finished'] + side['aborted']:
@@ -253,10 +282,13 @@ def check_counters(last, sent, complete, aborted, problems):
     if (send['finished'], send['aborted']) != (accepted, 0):
         problems.append(f'lidi-send finished {send["finished"]} and aborted {send["aborted"]} '
                         f'of {accepted} transfers sent')
-    if (receive['finished'], receive['aborted']) != (len(complete), len(aborted)):
+    # lidi-receive may also count a transfer whose start never came, and which therefore
+    # never reached the consumer, as started and aborted.
+    if receive['finished'] != len(complete) \
+            or not len(aborted) <= receive['aborted'] <= len(aborted) + len(missing):
         problems.append(f'lidi-receive finished {receive["finished"]} and aborted '
                         f'{receive["aborted"]}; the consumer saw {len(complete)} complete '
-                        f'and {len(aborted)} reset')
+                        f'and {len(aborted)} reset, and {len(missing)} are missing')
 
 
 def check_memory(config, samples, problems):

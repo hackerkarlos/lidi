@@ -275,6 +275,11 @@ def step_reset_short(context, blocks):
     assert len(connection.data) <= blocks * BLOCK_DATA, f'{len(connection.data)} bytes'
 
 
+def expect(context, source, complete):
+    """A connection the last step must find: with all of `source`, or reset within it."""
+    context.expected_connections.append((source, complete))
+
+
 def connection_of(context, source):
     """The one connection that carries `source`, told apart by its first record."""
     found = [c for c in context.sink.snapshot() if c.data and source.startswith(c.data[:1024])]
@@ -287,6 +292,7 @@ def step_both(context, end):
     assert wait_until(lambda: len(context.sink.results) == 2, SETTLE_TIMEOUT), \
         receiver_log(context)
     for client, source in enumerate(context.sources):
+        expect(context, source, end == 'complete')
         connection = connection_of(context, source)
         assert_prefix(connection.data, source)
         if end == 'complete':
@@ -302,6 +308,7 @@ def step_both(context, end):
 @then('a third 1 MB transfer arrives identical')
 def step_third(context):
     data = numbered_records('third', 1_000_000)
+    expect(context, data, True)
     context.client_sizes.append(len(data))
     send(context, data, 2 * SLOW_RATE)
     wait_for_last_packet(context, 2)
@@ -341,6 +348,25 @@ def step_heartbeat_came(context):
     assert any(b.kind == 'heartbeat' for b in blocks[inside[0]:inside[1]]), 'none'
 
 
+def fits(connection, source, complete):
+    if complete:
+        return (connection.data, connection.close_kind) == (source, 'eof')
+    return (connection.close_kind == 'reset' and len(connection.data) < len(source)
+            and source.startswith(connection.data))
+
+
+def check_connections(connections, expected):
+    """As many connections as transfers expected, each closed and each one of them."""
+    seen = [(len(c.data), c.close_kind) for c in connections]
+    assert len(connections) == len(expected), f'{len(expected)} expected, got {seen}'
+    unmatched = list(expected)
+    for connection in connections:
+        assert connection.closed_at, f'a connection is still open: {seen}'
+        match = next((e for e in unmatched if fits(connection, *e)), None)
+        assert match, f'a connection is none of the expected transfers: {seen}'
+        unmatched.remove(match)
+
+
 @then('the link lost the planned packets and nothing else')
 def step_link_faithful(context):
     """The last step, so that a fault seen is lidi's: the planned losses all happened, nothing
@@ -354,7 +380,6 @@ def step_link_faithful(context):
                 and counters['received'] == traffic.forwarded)
 
     time.sleep(FLUSH_DELAY)
-    connections = len(context.sink.snapshot())
     assert wait_until(settled, SETTLE_TIMEOUT), (read_udp_counters(), dropper.snapshot().seen,
                                                  dropper.snapshot().forwarded)
     traffic = dropper.snapshot()
@@ -365,8 +390,7 @@ def step_link_faithful(context):
     lost = [(b.client_id, b.sequence, b.kind, b.dropped) for b in traffic.blocks if b.dropped]
     assert lost == dropper.planned, f'lost {lost}, planned {dropper.planned}'
     assert all(loss.used for loss in dropper.losses), f'planned loss never came: {lost}'
-    assert len(context.sink.snapshot()) == connections
-    assert all(c.closed_at for c in context.sink.snapshot()), 'a connection is still open'
+    check_connections(context.sink.snapshot(), context.expected_connections)
     for client in context.unfinished:
         assert not is_finished(context, client), receiver_log(context)
     print(f'SUMMARY {context.scenario.name} | seen={traffic.seen} dropped={traffic.dropped} '

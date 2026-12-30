@@ -30,7 +30,7 @@ def good_run():
             size = sizes[n % 3]
             sha = f'{client}-{n}'
             transfers.append({'type': 'sent', 'client': client, 'n': n, 'size': size,
-                              'sha256': sha, 'error': None, 't': t})
+                              'sha256': sha, 'error': None, 'start': t - 5, 't': t})
             transfers.append({'type': 'recv', 'client': client, 'n': n, 'bytes': size,
                               'sha256': sha, 'end': 'eof', 'bad_offset': None, 't': t + 1})
     samples = []
@@ -75,6 +75,38 @@ def abort_one(run, index=20, lost_block_at=None):
             side['aborted'] += 1
         if lost_block_at is not None and sample['t'] >= lost_block_at:
             side['decode_failed'] = 1
+    return record
+
+
+def lose_transfers(run, indexes, blocks_at=(), counted=0):
+    """The consumer never sees these transfers. `blocks_at` are (time, blocks lost by then)
+    steps of the receiver's counter; `counted` of them lidi-receive counts as aborted."""
+    records = [recv(run, index) for index in indexes]
+    for record in records:
+        run['transfers'].remove(record)
+    for number, record in enumerate(records):
+        for sample in run['samples']:
+            side = sample['receive']
+            if sample['t'] >= record['t']:
+                side['finished'] -= 1
+                if number < counted:
+                    side['aborted'] += 1
+                else:
+                    side['started'] -= 1
+    lose_blocks(run, blocks_at)
+
+
+def lose_blocks(run, blocks_at):
+    for at, total in blocks_at:
+        for sample in run['samples']:
+            if sample['t'] >= at:
+                sample['receive']['blocks_lost'] = total
+
+
+def unnamed_reset(run, index, lost_block_at=None):
+    """An aborted transfer whose connection carried less than a header."""
+    record = abort_one(run, index, lost_block_at)
+    record.update(client=None, n=None, bytes=0)
     return record
 
 
@@ -161,6 +193,75 @@ class Verdict(unittest.TestCase):
     def test_transfer_that_never_arrived_fails(self):
         self.assert_fails('never reached the consumer',
                           lambda run: run['transfers'].remove(recv(run, 20)))
+
+    # Transfer n of client 0 is sent from 20n+5 to 20n+10, received at 20n+11.
+
+    def test_a_missing_transfer_with_a_loss_in_its_time_passes_and_is_printed(self):
+        run = good_run()
+        lose_transfers(run, [20], blocks_at=[(recv(run, 20)['t'], 1)])
+        with tempfile.TemporaryDirectory() as directory:
+            write(Path(directory), run)
+            problems, summary = soak_verdict.evaluate(Path(directory))
+        self.assertEqual(problems, [])
+        self.assertIn('missing (0, 20)', summary)
+
+    def test_a_missing_transfer_that_lidi_receive_counts_as_aborted_passes(self):
+        self.assertEqual(self.problems(lambda run: lose_transfers(
+            run, [20], blocks_at=[(recv(run, 20)['t'], 1)], counted=1)), [])
+
+    def test_more_aborts_than_resets_and_missing_transfers_fails(self):
+        def change(run):
+            lose_transfers(run, [20], blocks_at=[(recv(run, 20)['t'], 1)], counted=1)
+            side = run['samples'][-1]['receive']
+            side.update(finished=side['finished'] - 1, aborted=2)
+        self.assert_fails('consumer', change)
+
+    def test_a_loss_far_from_a_missing_transfer_does_not_explain_it(self):
+        self.assert_fails('transfer (0, 20) never reached',
+                          lambda run: lose_transfers(run, [20], blocks_at=[(700, 9)]))
+
+    def test_one_lost_block_explains_two_transfers_and_no_third(self):
+        # All three are near enough to the loss at 411 for it to explain any of them.
+        def two(run):
+            lose_transfers(run, [20, 21], blocks_at=[(recv(run, 20)['t'], 1)])
+
+        def three(run):
+            lose_transfers(run, [20, 21, 22], blocks_at=[(recv(run, 20)['t'], 1), (700, 5)])
+        self.assertEqual(self.problems(two), [])
+        self.assert_fails('never reached', three)
+
+    def test_aborts_and_missing_transfers_share_the_allowance_of_a_loss(self):
+        def change(run):
+            abort_one(run, 19)
+            lose_transfers(run, [20, 21], blocks_at=[(recv(run, 19)['t'], 1), (700, 5)])
+        self.assert_fails('no loss counter', change)
+
+    def test_a_block_counted_by_both_receiver_counters_is_one_loss(self):
+        def change(run):
+            at = recv(run, 20)['t']
+            lose_transfers(run, [20, 21, 22], blocks_at=[(at, 1)])
+            for sample in run['samples']:
+                if sample['t'] >= at:
+                    sample['receive']['decode_failed'] = 1
+        self.assert_fails('never reached', change)
+
+    def test_a_reset_without_a_header_stands_for_the_transfer_under_way(self):
+        def change(run):
+            unnamed_reset(run, 20, lost_block_at=recv(run, 20)['t'])
+        self.assertEqual(self.problems(change), [])
+
+    def test_a_reset_that_no_transfer_was_under_way_for_fails(self):
+        def change(run):
+            at = recv(run, 20)['t']
+            run['transfers'].append({'type': 'recv', 'client': None, 'n': None, 'bytes': 0,
+                                     'sha256': 'x', 'end': 'reset', 'bad_offset': None,
+                                     't': at})
+            lose_blocks(run, [(at, 1)])
+            for sample in run['samples']:
+                if sample['t'] >= at:
+                    sample['receive']['started'] += 1
+                    sample['receive']['aborted'] += 1
+        self.assert_fails('stands for no transfer', change)
 
     def test_delivery_of_something_never_sent_fails(self):
         self.assert_fails('never sent', lambda run: recv(run).update(n=999))

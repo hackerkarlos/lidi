@@ -103,7 +103,9 @@ class Run:
         self.started = time.monotonic()
         self.no_more_transfers = threading.Event()
         self.reason = None
+        self.stop_requested = False  # set by a signal, acted on by the watch loop
         self._lock = threading.Lock()
+        self.registered = {}  # (client, number): size of each transfer a client began to send
         self.delivered = set()  # (client, number) of each consumer connection that ended
         self.sent = set()
         self.open_connections = 0
@@ -120,6 +122,18 @@ class Run:
         with self._lock, open(self.results / f'{name}.jsonl', 'a') as file:
             file.write(json.dumps(record) + '\n')
 
+    def register(self, client, number, size):
+        with self._lock:
+            self.registered[client, number] = size
+
+    def could_be_a_transfer(self, head):
+        """Whether `head`, less than a header, begins a transfer that is still to arrive."""
+        with self._lock:
+            waiting = [(key, size) for key, size in self.registered.items()
+                       if key not in self.delivered]
+        return any(Source(self.filler, *key, size).chunk(0).startswith(head)
+                   for key, size in waiting)
+
     # Clients.
 
     def client(self, client):
@@ -128,13 +142,16 @@ class Run:
             size = transfer_size(self.options.seed, client, number)
             source = Source(self.filler, client, number, size)
             digest, error = hashlib.sha256(), None
+            # Before the first byte leaves: the consumer checks what arrives against this.
+            self.register(client, number, size)
+            start = self.now()
             try:
                 self.send(source, digest)
             except OSError as failure:
                 error = repr(failure)
             self.write('transfers', {'type': 'sent', 'client': client, 'n': number,
                                      'size': size, 'sha256': digest.hexdigest(),
-                                     'error': error, 't': self.now()})
+                                     'error': error, 'start': start, 't': self.now()})
             with self._lock:
                 self.sent.add((client, number))
             number += 1
@@ -175,7 +192,7 @@ class Run:
                         if len(head) < HEADER.size:
                             continue
                         magic, client, number, size, _ = HEADER.unpack_from(head)
-                        if magic != MAGIC or size > LARGEST:
+                        if magic != MAGIC or self.registered.get((client, number)) != size:
                             record['bad_offset'] = 0
                             source = False
                             continue
@@ -197,7 +214,7 @@ class Run:
                 end = 'reset'
             except OSError as failure:
                 end = repr(failure)
-        if source is None and head and not MAGIC.startswith(head[:len(MAGIC)]):
+        if source is None and head and not self.could_be_a_transfer(head):
             record['bad_offset'] = 0
         self.finish_connection(record, digest, end)
 
@@ -211,6 +228,15 @@ class Run:
     def drained(self):
         with self._lock:
             return self.sent <= self.delivered and self.open_connections == 0
+
+
+def handle_signals(run):
+    def request(*_):
+        # Only this: the handler interrupts the main thread, which may hold the lock.
+        run.stop_requested = True
+
+    for number in (signal.SIGTERM, signal.SIGINT):
+        signal.signal(number, request)
 
 
 def start_netem(percent):
@@ -348,6 +374,8 @@ def watch(run, processes):
         if shutil.disk_usage(run.results).free < options.min_free:
             run.stop('disk_low')
             break
+        if run.stop_requested:
+            run.stop('stopped')
         if t >= options.duration:
             run.stop('duration')
         if run.no_more_transfers.is_set():
@@ -393,8 +421,7 @@ def main():
     parser.add_argument('--min-free', type=int, default=2 * 1024**3,
                         help='stop when the disk of the results has fewer free bytes')
     run = Run(parser.parse_args())
-    for number in (signal.SIGTERM, signal.SIGINT):
-        signal.signal(number, lambda *_: run.stop('stopped'))
+    handle_signals(run)
     threading.excepthook = lambda args: (run.stop('error'), threading.__excepthook__(args))
     soak(run)
 

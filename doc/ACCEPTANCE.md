@@ -16,6 +16,9 @@ container cannot set `net.core.rmem_max`: on the machine that runs Docker it
 should be 30670500 or more, as Ansible sets it, or `start` warns that the
 receiver's socket buffer is smaller than in production.
 
+`start` builds only when Docker's disk has room: 6 GiB free before the image,
+4 GiB before the release build.
+
 ```bash
 ci/soak.sh start          # builds, starts a detached container, returns
 ci/soak.sh status         # any time: state, progress, CPU, memory, disk
@@ -31,8 +34,10 @@ Docker daemon or of the machine ends it, and it is not resumed.
 `evaluate` prints `VERDICT: PASS` only when all of this holds:
 
 - every file that ended normally has the sent size and SHA-256, and no
-  connection ever carried a wrong byte;
-- every aborted or missing transfer has a rise of a loss counter near it;
+  connection ever carried a byte that does not belong to a transfer that was sent;
+- every file that was sent either arrived, had its connection reset, or is listed
+  as `missing`; each reset and each missing file has a rise of a loss counter in
+  its own time, and one lost block answers for two of them at most;
 - on the receiver, started = finished + aborted, with none still active;
 - the memory of each process in the last hour is within 10 % of the second hour;
 - no process restarted or died, and no sample is missing;
@@ -118,33 +123,67 @@ and send it as in the test transfer.
 
 ### 24 hours at the target rate
 
-Target rate: ______ MB/s. Install `pv` on LOW to hold it. Restart nothing during
-the run.
+Target rate: ______ MiB/s. Install `pv` on LOW. Restart nothing during the run.
+
+`pv` holds the rate only while a file is being sent, and HIGH needs a few seconds
+between two files. So set `RATE` 5 % above the target, and use a file that takes
+about 5 minutes to send. What counts is what arrived over the whole window.
+
+Just before the run, on each host:
 
 ```bash
 # HIGH
+curl -s http://127.0.0.1:9002/metrics | grep -E 'blocks_lost|decode_failed|client_queue_full|"aborted"' > before.txt
+nstat -az UdpRcvbufErrors; ip -s link show <IF-HIGH>                    # note both
+ps -o rss= -C lidi-receive
+# LOW
+curl -s http://127.0.0.1:9001/metrics | grep -E 'lidi_error_udp_packets|"aborted"' > before.txt
+```
+
+Then the run:
+
+```bash
+# HIGH: one line in received.log for each connection, with the bytes that arrived
+rm -f received.log received.sha256
 while true; do
     nc -l 7000 > received.bin
-    sha256sum received.bin | cut -d' ' -f1 >> received.sha256
+    stat -c %s received.bin >> received.log
+    mv received.bin done.bin                       # hash it while the next one arrives
+    sha256sum < done.bin | cut -d' ' -f1 >> received.sha256 &
 done
-# LOW: 5 s between files, so that the consumer listens again
-RATE=10m    # the target rate, in pv's units (10m is 10 MiB/s)
-end=$(($(date +%s) + 86400))
-while [ "$(date +%s)" -lt "$end" ]; do
-    head -c 1G /dev/urandom > test.bin
-    sha256sum test.bin | cut -d' ' -f1 >> sent.sha256
+# LOW, once HIGH is listening
+RATE=11010048                                   # bytes/s: here 10 MiB/s and 5 %
+head -c "$((RATE * 300))" /dev/urandom > test.bin
+hash=$(sha256sum test.bin | cut -d' ' -f1)
+rm -f sent.sha256
+start=$(date +%s)
+while [ "$(($(date +%s) - start))" -lt 86400 ]; do
+    echo "$hash" >> sent.sha256
     pv -q -L "$RATE" test.bin | nc -N 127.0.0.1 5000
     sleep 5
 done
+echo "window: $(($(date +%s) - start)) s"
+```
+
+After LOW has printed the window and HIGH's last file has arrived, stop the HIGH
+loop with Ctrl-C, `wait` for the last checksum, and, with LOW's number of seconds:
+
+```bash
+# HIGH
+awk -v seconds=<WINDOW> '{ bytes += $1 } END { printf "%.2f MiB/s\n", bytes / seconds / 1048576 }' received.log
+curl -s http://127.0.0.1:9002/metrics | grep -E 'blocks_lost|decode_failed|client_queue_full|"aborted"' | diff before.txt -
+# LOW
+curl -s http://127.0.0.1:9001/metrics | grep -E 'lidi_error_udp_packets|"aborted"' | diff before.txt -
 ```
 
 | Step | Command | Expected | Result |
 |------|---------|----------|--------|
-| 2.4.1 | compare `sent.sha256` and `received.sha256` with `diff` | no difference | |
-| 2.4.2 | HIGH: `curl -s http://127.0.0.1:9002/metrics \| grep -E 'blocks_lost\|decode_failed\|client_queue_full\|aborted\|uptime'` | all 0 (**0 blocks lost**); uptime at least 86400 | |
-| 2.4.3 | LOW: `curl -s http://127.0.0.1:9001/metrics \| grep -E 'lidi_error_udp_packets\|aborted\|uptime'` | 0 errors, 0 aborted; uptime at least 86400 | |
-| 2.4.4 | HIGH: `nstat -az UdpRcvbufErrors`; `ip -s link show <IF-HIGH>` | no dropped datagrams; no errors or drops | |
-| 2.4.5 | both: `ps -o rss= -C lidi-send` / `lidi-receive`, after 1 hour and at the end | about the same | |
+| 2.4.1 | the `awk` line on HIGH | at least the target rate | |
+| 2.4.2 | compare `sent.sha256` and `received.sha256` with `diff` | no difference | |
+| 2.4.3 | both: the `diff` with `before.txt` | no output: no loss counter rose during the run | |
+| 2.4.4 | both: `curl -s http://127.0.0.1:900X/metrics \| grep uptime` | at least the window: no restart | |
+| 2.4.5 | HIGH: `nstat -az UdpRcvbufErrors`; `ip -s link show <IF-HIGH>` | the same drop and error counts as before the run | |
+| 2.4.6 | both: `ps -o rss= -C lidi-send` / `lidi-receive`, after 1 hour and at the end | about the same | |
 
 ### Each alert, once, on purpose
 
@@ -227,6 +266,7 @@ Also known:
 
 | Part | Date | Commit | Run by | Result | Notes |
 |------|------|--------|--------|--------|-------|
+| 1. Trial, 5 minutes (not the acceptance run) | 2026-12-30 | lidi as in `dbf6a19`, soak test as in this file's commit | Claude | PASS | `net.core.rmem_max` 4194304, **below** the 30670500 of 1.0: a smaller socket buffer than in production; no datagram dropped for want of it |
 | 1. Soak, 8 hours | | | | | |
 | 2.0 Deployment | | | | | |
 | 2.1 LOW reboot, static ARP | | | | | |
