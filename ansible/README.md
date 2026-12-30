@@ -347,9 +347,15 @@ Afterwards:
 The version that runs, on LOW and on HIGH:
 
 ```bash
-sudo journalctl -u lidi-send | grep ' version ' | tail -n1      # LOW
-sudo journalctl -u lidi-receive | grep ' version ' | tail -n1   # HIGH
+unit=lidi-send        # on HIGH: lidi-receive; for 2.1.1 the same names
+id=$(systemctl show -p InvocationID --value "$unit")
+sudo journalctl "_SYSTEMD_INVOCATION_ID=$id" | grep ' version '
 ```
+
+This shows the process that runs now, not an earlier one. lidi logs the line at
+level `Info`: at `Warn` or `Error` there is none. Then compare the `sha256sum`
+of the installed binary with that of the one you deployed, and check that the
+unit was restarted since (`systemctl status`).
 
 The version number does not tell two commits apart: check also that both sides
 got the same `lidi_source_version`, or binaries of the same build.
@@ -370,6 +376,10 @@ nc -N <sender_host> 5000 < /tmp/test.bin
 
 Then run `sha256sum /tmp/test.bin` on HIGH: the two must be equal. Start the
 consumer again.
+
+This needs a TCP port on both sides. With Unix sockets only, use `nc -lU` and
+`nc -NU` with the paths of the sockets, as a user who may open them. Over TLS,
+send the file with your own producer and compare it at your own consumer.
 
 ### Rolling back to 2.1.1
 

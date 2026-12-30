@@ -169,7 +169,7 @@ versions() {
     local pair host side line
     for pair in "low send" "high receive"; do
         read -r host side <<<"$pair"
-        line=$("$host" sh -c "journalctl -u lidi-$side | grep ' version ' | tail -n1")
+        line=$("$host" sh -c "journalctl _SYSTEMD_INVOCATION_ID=\$(systemctl show -p InvocationID --value lidi-$side) | grep ' version '")
         grep -Eq " version $1" <<<"$line" || fail "lidi-$side: version $1 expected, got '$line'"
     done
     ok "both sides log version $1"
@@ -553,6 +553,10 @@ if [ "$vm_rmem" -ge "$DEFAULT_RMEM" ]; then
     grep -qF "UDP socket receive buffer size set to $((2 * DEFAULT_RMEM))" "$TMP/receive.log" \
         || fail "lidi-receive did not ask for $DEFAULT_RMEM bytes"
     ! grep -q 'recv buffer may be too small' "$TMP/receive.log" || fail "recv buffer may be too small"
+elif [ "$((2 * vm_rmem))" -ge "$DEFAULT_RMEM" ]; then
+    # Linux doubles what it grants, so lidi-receive is content and does not name its request.
+    grep -qF "UDP socket receive buffer size set to $((2 * vm_rmem))" "$TMP/receive.log" \
+        || fail "lidi-receive did not get the $vm_rmem bytes that the kernel allows"
 else
     grep -qF "recv buffer may be too small ($((2 * vm_rmem)) < $DEFAULT_RMEM)" "$TMP/receive.log" \
         || fail "lidi-receive did not ask for $DEFAULT_RMEM bytes"

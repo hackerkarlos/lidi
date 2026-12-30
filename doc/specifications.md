@@ -194,7 +194,7 @@ Example: `tcp[hash=true]:127.0.0.1:4000`
 - **Lost starts:** blocks whose `Start` does not arrive for this duration are dropped, and the transfer counts as started and aborted
 - **Choosing a value:** it must be longer than the longest pause a client makes, and longer than `reset_timeout`: with several ports, a `Start` can be held until its port has been idle for `reset_timeout`
 - **Set it on every production receiver:** without it, a transfer whose `End` block is lost entirely, on a link that then goes idle, stays open for ever. Client ids come round after 65536 transfers, and a new transfer could then reach its consumer
-- **Abort as the consumer sees it:** on Linux and other Unix systems, the TCP or TLS connection of a transfer that cannot be delivered whole is reset. On Windows no reset is made, and the consumer can see a normal end. Unix sockets have no reset
+- **Abort as the consumer sees it:** on Linux and other Unix systems, the TCP or TLS connection of a transfer that cannot be delivered whole is reset, with one exception over TLS (see "Known limits" in `SECURITY.md`). On Windows no reset is made, and the consumer can see a normal end. Unix sockets have no reset
 - **Purpose:** Reclaim resources from stale or disconnected downstream clients
 
 ---
