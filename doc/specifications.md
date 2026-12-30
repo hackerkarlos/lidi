@@ -187,6 +187,7 @@ Example: `tcp[hash=true]:127.0.0.1:4000`
 ### abort_timeout
 - **Default:** disabled (no timeout); `0` means the same
 - **Behaviour:** If a client receives no data for this duration, its connection is closed. So is the connection of a TCP, TLS or Unix client that does not accept the connection, does not answer the TLS handshake, or accepts no data for this duration. The limit is on each pause, not on the whole transfer, which a slow client can make much longer than this duration. Over TLS, progress is only seen a record at a time: a TLS client must take at least one record (up to 16 kB) within the duration
+- **Lost starts:** blocks whose `Start` does not arrive for this duration are dropped, and the transfer counts as started and aborted
 - **Choosing a value:** it must be longer than the longest pause a client makes
 - **Purpose:** Reclaim resources from stale or disconnected downstream clients
 

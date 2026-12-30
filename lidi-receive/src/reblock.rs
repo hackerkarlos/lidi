@@ -26,6 +26,12 @@ fn report_other_block_size<Lifecycle>(
     }
 }
 
+/// What became of a block sent to dispatch.
+struct Outcome {
+    decoded: bool,
+    synchronization_lost: bool,
+}
+
 fn send_to_dispatch<Lifecycle>(
     receiver: &crate::Receiver<Lifecycle>,
     gate: &mut trust::Gate,
@@ -33,7 +39,7 @@ fn send_to_dispatch<Lifecycle>(
     id: u8,
     blocks: &mut [Block],
     packet_vec_pool: &mut Vec<Vec<raptorq::EncodingPacket>>,
-) -> Result<bool, crate::Error>
+) -> Result<Outcome, crate::Error>
 where
     Lifecycle: ClientLifecycle,
 {
@@ -79,6 +85,8 @@ where
             .inspect_err(|e| log::error!("block {id}: {e}"))
             .ok()
     });
+
+    let is_decoded = decoded.is_some();
 
     match decoded {
         None => {
@@ -132,11 +140,17 @@ where
                 session_id,
                 dispatch::Message::LostBlock(session_id),
             )?;
-            return Ok(true);
+            return Ok(Outcome {
+                decoded: is_decoded,
+                synchronization_lost: true,
+            });
         }
     }
 
-    Ok(false)
+    Ok(Outcome {
+        decoded: is_decoded,
+        synchronization_lost: false,
+    })
 }
 
 // Forcibly decodes every non-empty block still in the current window: called on a reset
@@ -161,10 +175,14 @@ where
                 log::warn!(
                     "block {cur_id} is incomplete ({nb_packets} packets) after reset timeout, forcibly send to decode"
                 );
+            }
+            let outcome =
+                send_to_dispatch(receiver, gate, session_id, *cur_id, blocks, packet_vec_pool)?;
+            // One held by the gate is counted there, if it is not delivered in the end.
+            if !outcome.decoded {
                 #[cfg(feature = "prometheus")]
                 metrics::counter!("lidi_receive_blocks_lost").increment(1);
             }
-            let _ = send_to_dispatch(receiver, gate, session_id, *cur_id, blocks, packet_vec_pool)?;
         }
         *cur_id = cur_id.wrapping_add(1);
     }
@@ -341,7 +359,8 @@ where
                 cur_id,
                 &mut blocks,
                 &mut packet_vec_pool,
-            )?;
+            )?
+            .synchronization_lost;
             cur_id = cur_id.wrapping_add(1);
         }
     }

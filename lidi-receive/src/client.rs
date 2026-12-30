@@ -6,13 +6,14 @@ use lidi_command_utils::config;
 use lidi_command_utils::fork_metrics;
 use lidi_protocol as protocol;
 
+/// Returns whether the transfer arrived in full: `false` means that it was aborted.
 pub fn start<Lifecycle>(
     receiver: &crate::Receiver<Lifecycle>,
     endpoint_id: protocol::EndpointId,
     endpoint: &config::Endpoint,
     client_id: protocol::ClientId,
     for_client: &crossbeam_channel::Receiver<protocol::Block>,
-) -> Result<(), crate::Error>
+) -> Result<bool, crate::Error>
 where
     Lifecycle: ClientLifecycle,
 {
@@ -48,7 +49,7 @@ where
     #[cfg(feature = "prometheus")]
     transfer.end(matches!(result, Ok(true)));
 
-    result.map(|_| ())
+    result
 }
 
 /// Writes the transfer to `client`. Returns whether it arrived in full: `false` means that

@@ -50,8 +50,12 @@ where
                 })
                 .unwrap();
 
-            // `client::start` logs its errors.
-            if client::start(receiver, endpoint_id, endpoint, client_id, &for_client).is_err() {
+            // `client::start` logs its errors. An abort can overtake blocks of its transfer on
+            // another port: like those of a failed one, they must not wait for a start.
+            if !matches!(
+                client::start(receiver, endpoint_id, endpoint, client_id, &for_client),
+                Ok(true)
+            ) {
                 failed = true;
             }
 

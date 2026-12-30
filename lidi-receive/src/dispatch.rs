@@ -1,13 +1,11 @@
 //! Worker that manages active transfers queue and dispatch incoming [`crate::protocol`]
 //! blocks to clients
 
-use crate::{ActiveTransfer, ClientLifecycle};
-#[cfg(all(feature = "heartbeat", feature = "prometheus"))]
+use crate::{ActiveTransfer, ClientLifecycle, pending};
+#[cfg(feature = "prometheus")]
 use lidi_command_utils::fork_metrics;
 use lidi_protocol as protocol;
-#[cfg(feature = "heartbeat")]
-use std::time;
-use std::{collections, thread};
+use std::{thread, time};
 
 const WINDOW_WIDTH: protocol::ClientId = protocol::ClientId::MAX / 2;
 
@@ -15,6 +13,21 @@ pub enum Message {
     NewSession(protocol::SessionId),
     LostBlock(protocol::SessionId),
     Block(protocol::SessionId, protocol::Block),
+}
+
+/// Counts a transfer that is given up before its start arrived: no worker will.
+#[cfg_attr(not(feature = "prometheus"), allow(clippy::missing_const_for_fn))]
+fn count_aborted() {
+    #[cfg(feature = "prometheus")]
+    drop(fork_metrics::Transfer::start(fork_metrics::RECEIVE));
+}
+
+fn new_queue(size: usize) -> pending::Queue {
+    if 0 < size {
+        crossbeam_channel::bounded(size)
+    } else {
+        crossbeam_channel::unbounded()
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -30,32 +43,48 @@ where
         // for the heartbeat block to arrive
         hb.mul_f32(1.25)
     });
+    #[cfg(feature = "heartbeat")]
+    let mut heartbeat_due = heartbeat_check.map(|check| time::Instant::now() + check);
 
     let mut session_id = 0;
 
-    let mut pending_start = collections::HashMap::new();
+    let mut pending_start = pending::PendingStarts::new(receiver.config.abort_timeout);
 
     let mut transfer_number: u64 = 0;
 
     loop {
-        #[cfg(not(feature = "heartbeat"))]
-        let message = receiver.for_dispatch.recv()?;
+        give_up_expired(receiver, &mut pending_start);
+
+        let due = pending_start.due();
         #[cfg(feature = "heartbeat")]
-        let message = match heartbeat_check.as_ref() {
+        let due = due.into_iter().chain(heartbeat_due).min();
+
+        let message = match due {
             None => receiver.for_dispatch.recv()?,
-            Some(hb_check) => match receiver.for_dispatch.recv_timeout(*hb_check) {
+            Some(due) => match receiver.for_dispatch.recv_deadline(due) {
                 Err(crossbeam_channel::RecvTimeoutError::Timeout) => {
-                    let hb = receiver.config.heartbeat.as_ref().unwrap();
-                    if last_heartbeat.elapsed() > *hb {
-                        #[cfg(feature = "prometheus")]
-                        metrics::counter!("lidi_receive_heartbeat_missed").increment(1);
-                        log::warn!("no heartbeat block received for {} second(s)", hb.as_secs());
+                    #[cfg(feature = "heartbeat")]
+                    if heartbeat_due.is_some_and(|due| due <= time::Instant::now()) {
+                        let hb = receiver.config.heartbeat.as_ref().unwrap();
+                        if last_heartbeat.elapsed() > *hb {
+                            #[cfg(feature = "prometheus")]
+                            metrics::counter!("lidi_receive_heartbeat_missed").increment(1);
+                            log::warn!(
+                                "no heartbeat block received for {} second(s)",
+                                hb.as_secs()
+                            );
+                        }
+                        heartbeat_due = heartbeat_check.map(|check| time::Instant::now() + check);
                     }
                     continue;
                 }
                 message => message?,
             },
         };
+        #[cfg(feature = "heartbeat")]
+        {
+            heartbeat_due = heartbeat_check.map(|check| time::Instant::now() + check);
+        }
 
         let block = match message {
             // Another port still gave up blocks of the session before: no transfer of this one
@@ -65,7 +94,11 @@ where
                 continue;
             }
             Message::LostBlock(_) => {
-                pending_start.clear();
+                for client_id in pending_start.clear() {
+                    log::error!("client {client_id:x}: lost a block while waiting for its start");
+                    receiver.failed_transfers.insert(client_id);
+                    count_aborted();
+                }
 
                 let actives = receiver.active_transfers.clone();
                 for (client_id, ActiveTransfer { sendq, .. }) in actives {
@@ -97,7 +130,12 @@ where
 
                     log::info!("new session is {new_session_id:x}");
 
-                    pending_start.clear();
+                    for client_id in pending_start.clear() {
+                        log::error!(
+                            "client {client_id:x}: its start did not arrive in its session"
+                        );
+                        count_aborted();
+                    }
 
                     let actives = receiver.active_transfers.clone();
                     for (client_id, ActiveTransfer { sendq, .. }) in actives {
@@ -171,21 +209,14 @@ where
                     None => {
                         log::error!("client {client_id:x} for invalid endpoint");
                         receiver.failed_transfers.insert(client_id);
+                        if pending_start.take(client_id).is_some() {
+                            count_aborted();
+                        }
                     }
                     Some(endpoint_id) => {
-                        let (client_sendq, client_recvq) =
-                            pending_start.remove(&client_id).unwrap_or_else(|| {
-                                if 0 < receiver.config.client_queue_size {
-                                    crossbeam_channel::bounded(receiver.config.client_queue_size)
-                                } else {
-                                    crossbeam_channel::unbounded()
-                                }
-                            });
-
-                        #[cfg(feature = "prometheus")]
-                        #[allow(clippy::cast_precision_loss)]
-                        metrics::gauge!("lidi_receive_pending_start_count")
-                            .set(pending_start.len() as f64);
+                        let (client_sendq, client_recvq) = pending_start
+                            .take(client_id)
+                            .unwrap_or_else(|| new_queue(receiver.config.client_queue_size));
 
                         transfer_number += 1;
                         let transfer = ActiveTransfer {
@@ -234,58 +265,41 @@ where
                         }
                     }
                     dashmap::Entry::Vacant(_) => {
-                        match pending_start.entry(client_id) {
-                            collections::hash_map::Entry::Occupied(oe) => {
-                                if let Err(e) = oe.get().0.try_send(block) {
-                                    #[cfg(feature = "prometheus")]
-                                    metrics::counter!("lidi_receive_client_queue_full")
-                                        .increment(1);
-                                    log::error!(
-                                        "failed to send block to client {client_id:x}: {e}"
-                                    );
-                                    oe.remove();
-                                    receiver.failed_transfers.insert(client_id);
-                                }
-                            }
-                            collections::hash_map::Entry::Vacant(ve) => {
-                                let (client_sendq, client_recvq) = if 0 < receiver
-                                    .config
-                                    .client_queue_size
-                                {
-                                    crossbeam_channel::bounded(receiver.config.client_queue_size)
-                                } else {
-                                    crossbeam_channel::unbounded()
-                                };
-
-                                if client_sendq
-                                    .try_send(block)
-                                    .inspect_err(|e| {
-                                        #[cfg(feature = "prometheus")]
-                                        metrics::counter!("lidi_receive_client_queue_full")
-                                            .increment(1);
-                                        log::error!(
-                                            "failed to send block to client {client_id:x}: {e}"
-                                        );
-                                        receiver.failed_transfers.insert(client_id);
-                                    })
-                                    .is_ok()
-                                {
-                                    ve.insert((client_sendq, client_recvq));
-                                } else {
-                                    receiver.failed_transfers.insert(client_id);
-                                }
-                            }
+                        if let Err(e) = pending_start
+                            .add(block, || new_queue(receiver.config.client_queue_size))
+                        {
+                            #[cfg(feature = "prometheus")]
+                            metrics::counter!("lidi_receive_client_queue_full").increment(1);
+                            log::error!("failed to send block to client {client_id:x}: {e}");
+                            receiver.failed_transfers.insert(client_id);
+                            count_aborted();
                         }
-
-                        #[cfg(feature = "prometheus")]
-                        #[allow(clippy::cast_precision_loss)]
-                        metrics::gauge!("lidi_receive_pending_start_count")
-                            .set(pending_start.len() as f64);
                     }
                 }
             }
         }
 
         thread::yield_now();
+    }
+}
+
+/// Gives up the transfers whose start has not arrived for `abort_timeout`.
+fn give_up_expired<Lifecycle>(
+    receiver: &crate::Receiver<Lifecycle>,
+    pending_start: &mut pending::PendingStarts,
+) where
+    Lifecycle: ClientLifecycle,
+{
+    let Some(limit) = receiver.config.abort_timeout else {
+        return;
+    };
+    for client_id in pending_start.expire(time::Instant::now()) {
+        log::error!(
+            "client {client_id:x}: its start did not arrive within {} seconds",
+            limit.as_secs()
+        );
+        // What still comes of it is not another transfer.
+        receiver.failed_transfers.insert(client_id);
+        count_aborted();
     }
 }

@@ -52,10 +52,12 @@ On lidi-receive:
 
 - A consumer that cannot be reached gives a started and aborted transfer.
 - So does a transfer for an endpoint that lidi-receive is not configured with.
-- Data that arrives without a start block is no transfer and is not counted here.
-- A block lost just before the link goes idle can leave `lidi_receive_blocks_lost` and
-  `lidi_receive_blocks_decode_failed` at 0. With `abort_timeout` set the transfer is then counted
-  as aborted; without it, it stays active.
+- So does a transfer whose start never arrives, once its data is given up: after `abort_timeout`
+  (without it, only when a block is lost, its queue is full or `lidi-send` starts a new session).
+  Until then `lidi_receive_pending_start_count` shows it.
+- A transfer of which nothing arrives cannot be counted.
+- When the last blocks of a transfer never arrive and nothing follows them, no block counts as lost.
+  With `abort_timeout` set the transfer is then counted as aborted; without it, it stays active.
 
 A source that sends a transfer is counted by both sides separately: lidi-send can report
 finished for a transfer that lidi-receive aborts, because the diode gives no answer.
@@ -218,19 +220,22 @@ lidi_send_block_recycler_len 3
 
 **Type:** Counter
 
-**Description:** Total number of RaptorQ blocks abandoned without attempting decode.
+**Description:** Total number of blocks given up, other than those that failed to decode while
+packets kept coming (see `lidi_receive_blocks_decode_failed`).
 
 **Units:** Blocks
 
 **Interpretation:**
-- Blocks discarded due to timeout or explicit abort
-- Different from `blocks_decode_failed` (not even attempted)
-- Occurs when `reset_timeout` expires on incomplete block
+- Counts a block that was still incomplete when `reset_timeout` expired, if it could not be decoded
+  then (`lidi_receive_blocks_decode_failed` counts it too). One that could be decoded is delivered
+  and not counted
+- Counts a block that was still incomplete when much later ones arrived
+- Counts decoded blocks that were not delivered because the sender's block size was not proved to be
+  the same (see `SECURITY.md`, "Known limits")
 
 **Usage:**
 - Monitor for network interruptions
-- Alert on frequent increments
-- Adjust `reset_timeout` if this is too high
+- Alert on any increment: each one aborts the running transfers
 
 ---
 

@@ -43,6 +43,7 @@ mod client;
 mod client_reorder;
 mod clients;
 mod dispatch;
+mod pending;
 mod reblock;
 mod socket;
 mod throttle;
