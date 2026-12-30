@@ -1,0 +1,238 @@
+# Acceptance
+
+What must pass before lidi 3.1 is called production ready. Part 1 runs in Docker.
+Part 2 runs on the real diode, by hand. Fill in the result fields and the table at
+the end. Call it production ready only when every row has a result.
+
+## Part 1: soak test
+
+Two clients send files of 1 KB to 1 GB, at 20 MB/s each, for 8 hours, through
+`lidi-send` and `lidi-receive` with the settings Ansible deploys. 0.1 % of the
+UDP packets are dropped at random. Nothing but checksums, counters and logs is
+stored.
+
+On a Linux machine with Docker, in a checkout of the commit to be accepted. A
+container cannot set `net.core.rmem_max`: on the machine that runs Docker it
+should be 30670500 or more, as Ansible sets it, or `start` warns that the
+receiver's socket buffer is smaller than in production.
+
+```bash
+ci/soak.sh start          # builds, starts a detached container, returns
+ci/soak.sh status         # any time: state, progress, CPU, memory, disk
+ci/soak.sh stop           # only to give up: the verdict is then FAIL
+ci/soak.sh evaluate       # after 8 hours and a few minutes
+ci/soak.sh remove         # after the result is written down
+```
+
+The run does not depend on the shell that started it. It ends by itself, also
+when the free disk falls below 2 GB (the verdict is then FAIL). A restart of the
+Docker daemon or of the machine ends it, and it is not resumed.
+
+`evaluate` prints `VERDICT: PASS` only when all of this holds:
+
+- every file that ended normally has the sent size and SHA-256, and no
+  connection ever carried a wrong byte;
+- every aborted or missing transfer has a rise of a loss counter near it;
+- on the receiver, started = finished + aborted, with none still active;
+- the memory of each process in the last hour is within 10 % of the second hour;
+- no process restarted or died, and no sample is missing;
+- both clients completed transfers, some were completed in every eighth of the
+  run, and at least half of what the clients are paced to send arrived;
+- packets were really dropped.
+
+| Step | Command | Expected | Result |
+|------|---------|----------|--------|
+| 1.0 | `sysctl net.core.rmem_max` on the Docker machine | 30670500 or more | |
+| 1.1 | `ci/soak.sh start` | `started for 28800 s`, no `WARNING` | |
+| 1.2 | `ci/soak.sh evaluate` | `VERDICT: PASS` (note `complete`, `aborted`, `complete_bytes`) | |
+
+## Part 2: the real diode
+
+Placeholders: `<IF-LOW>` and `<IF-HIGH>` are the fiber interfaces, `<HIGH-IP>`
+the receiver's address on the link, `6000` the UDP port, `5000` the sender's TCP
+port (`lidi_send_from_tcp`, here on `127.0.0.1`; else use its address) and `7000`
+the consumer's (`lidi_receive_to_tcp`). Use your own values.
+
+### Before the tests
+
+Deploy as [`ansible/README.md`](../ansible/README.md) says, with `lidi_http_addr`
+set on both hosts (`127.0.0.1:9001` on LOW, `127.0.0.1:9002` on HIGH), and set up
+monitoring as [`RUNBOOK.md`](RUNBOOK.md) says, once on each side.
+
+**The test transfer**, used below. Start the HIGH command first; `nc` takes one
+connection and exits.
+
+```bash
+nc -l 7000 > received.bin && sha256sum received.bin     # HIGH (the consumer host)
+head -c 100M /dev/urandom > test.bin                    # LOW
+sha256sum test.bin && nc -N 127.0.0.1 5000 < test.bin   # LOW
+```
+
+It passes when the two checksums are equal. The sender's `finished` does not
+show that the file arrived: only HIGH knows.
+
+| Step | Command | Expected | Result |
+|------|---------|----------|--------|
+| 2.0.1 | LOW, HIGH: `systemctl is-active lidi-send` / `lidi-receive` | `active` | |
+| 2.0.2 | HIGH: `sysctl net.core.rmem_max` | `30670500` or more (with the default `mtu`, `block`, `repair`) | |
+| 2.0.3 | HIGH: `journalctl -u lidi-receive -b \| grep 'recv buffer'` | `receive buffer size set to 61341000`, and no `may be too small` | |
+| 2.0.4 | HIGH: `curl -s http://127.0.0.1:9002/metrics \| grep last_heartbeat` twice, 10 s apart | a Unix time that advances | |
+| 2.0.5 | the test transfer | equal checksums | |
+
+### LOW reboots: static ARP and boot order
+
+| Step | Command | Expected | Result |
+|------|---------|----------|--------|
+| 2.1.1 | LOW: `sudo reboot` | it comes back | |
+| 2.1.2 | LOW: `ip neigh show dev <IF-LOW>` | `<HIGH-IP> lladdr <HIGH-MAC> PERMANENT` | |
+| 2.1.3 | LOW: `systemctl status lidi-static-neigh lidi-send` | both active, no `dependency` failure | |
+| 2.1.4 | LOW: `journalctl -b -o short-monotonic -u lidi-static-neigh -u lidi-send` | the neighbour unit finished before `lidi-send` started | |
+| 2.1.5 | LOW: `systemctl show lidi-static-neigh -p After` | lists `sys-subsystem-net-devices-<IF-LOW>.device` | |
+| 2.1.6 | LOW: `systemctl list-timers lidi-static-neigh-refresh` | a next run within a minute | |
+| 2.1.7 | the test transfer | equal checksums | |
+| 2.1.8 | LOW: `sudo ip link set <IF-LOW> down && sleep 10 && sudo ip link set <IF-LOW> up`, wait 70 s, `ip neigh show dev <IF-LOW>` | the `PERMANENT` entry is back (if the interface needs its address set again, do that first) | |
+| 2.1.9 | the test transfer | equal checksums | |
+
+### Cable pulled for 5 minutes
+
+Make `big.bin` large enough to take over a minute (`head -c 5G /dev/urandom > big.bin`),
+and send it as in the test transfer.
+
+| Step | Command | Expected | Result |
+|------|---------|----------|--------|
+| 2.2.1 | pull the fiber during the transfer; keep it out 5 minutes | HIGH: `nc` ends within about a minute; `received.bin` is shorter than `big.bin` | |
+| 2.2.2 | HIGH: monitoring | `LidiNoHeartbeat` and `LidiTransfersAborted` fire | |
+| 2.2.3 | put the fiber back; LOW: `ip neigh show dev <IF-LOW>` | the entry is still `PERMANENT` | |
+| 2.2.4 | HIGH: heartbeat time, as in 2.0.4 | advances again, without a restart | |
+| 2.2.5 | the test transfer | equal checksums | |
+
+### HIGH reboots during a transfer
+
+| Step | Command | Expected | Result |
+|------|---------|----------|--------|
+| 2.3.1 | send `big.bin`; during it, HIGH: `sudo reboot` | the consumer gets a connection reset or a short file, never a full one. With `nc` on HIGH itself: `received.bin` is shorter than `big.bin` | |
+| 2.3.2 | after the boot, HIGH: `systemctl is-active lidi-receive`, `sysctl net.core.rmem_max` | `active`; still raised | |
+| 2.3.3 | the test transfer | equal checksums | |
+| 2.3.4 | send `big.bin`; during it, cut HIGH's power | the consumer, if it is another host, can get **no** reset: it must treat a transfer without a normal end as incomplete (note what it did) | |
+| 2.3.5 | power on; the test transfer | equal checksums | |
+
+### 24 hours at the target rate
+
+Target rate: ______ MB/s. Install `pv` on LOW to hold it. Restart nothing during
+the run.
+
+```bash
+# HIGH
+while true; do
+    nc -l 7000 > received.bin
+    sha256sum received.bin | cut -d' ' -f1 >> received.sha256
+done
+# LOW: 5 s between files, so that the consumer listens again
+RATE=10m    # the target rate, in pv's units (10m is 10 MiB/s)
+end=$(($(date +%s) + 86400))
+while [ "$(date +%s)" -lt "$end" ]; do
+    head -c 1G /dev/urandom > test.bin
+    sha256sum test.bin | cut -d' ' -f1 >> sent.sha256
+    pv -q -L "$RATE" test.bin | nc -N 127.0.0.1 5000
+    sleep 5
+done
+```
+
+| Step | Command | Expected | Result |
+|------|---------|----------|--------|
+| 2.4.1 | compare `sent.sha256` and `received.sha256` with `diff` | no difference | |
+| 2.4.2 | HIGH: `curl -s http://127.0.0.1:9002/metrics \| grep -E 'blocks_lost\|decode_failed\|client_queue_full\|aborted\|uptime'` | all 0 (**0 blocks lost**); uptime at least 86400 | |
+| 2.4.3 | LOW: `curl -s http://127.0.0.1:9001/metrics \| grep -E 'lidi_error_udp_packets\|aborted\|uptime'` | 0 errors, 0 aborted; uptime at least 86400 | |
+| 2.4.4 | HIGH: `nstat -az UdpRcvbufErrors`; `ip -s link show <IF-HIGH>` | no dropped datagrams; no errors or drops | |
+| 2.4.5 | both: `ps -o rss= -C lidi-send` / `lidi-receive`, after 1 hour and at the end | about the same | |
+
+### Each alert, once, on purpose
+
+Every alert must reach the person who is to act on it. After each step, wait until
+the alert clears. `iptables` rules are removed with the same command, `-D` for `-I`.
+
+| Step | Alert | How to raise it | Expected | Result |
+|------|-------|-----------------|----------|--------|
+| 2.5.1 | `LidiDown` | LOW: `sudo systemctl stop lidi-send` for 3 minutes, then `start` | fires on LOW | |
+| 2.5.2 | `LidiRestarted` | HIGH: after it has run some minutes, `sudo systemctl restart lidi-receive` | fires on HIGH | |
+| 2.5.3 | `LidiNoHeartbeat` | LOW: `sudo systemctl stop lidi-send` for 2 minutes | fires on HIGH | |
+| 2.5.4 | `LidiBlocksLost` and `LidiTransfersAborted` (critical) | HIGH: `sudo iptables -I INPUT -p udp --dport 6000 -m statistic --mode random --probability 0.3 -j DROP`, send `big.bin`, remove the rule | both fire on HIGH; `received.bin` is shorter | |
+| 2.5.5 | `LidiSendErrors` | LOW: `sudo iptables -I OUTPUT -p udp --dport 6000 -j DROP` for 1 minute | fires on LOW | |
+| 2.5.6 | `LidiTransfersAborted` (warning) | LOW: the command below, which resets its connection | fires on LOW, and the critical one on HIGH | |
+| 2.5.7 | `LidiMalformedPackets` | LOW: `echo junk \| nc -u -w1 <HIGH-IP> 6000` | fires on HIGH | |
+| 2.5.8 | `LidiClientQueueFull` | HIGH: `nc -l 7000 \| pv -q -L 100k > /dev/null` as the consumer (install `pv`), LOW: send `big.bin` at the target rate; stop the consumer afterwards | fires on HIGH | |
+
+For 2.5.6, with the consumer listening on HIGH:
+
+```bash
+python3 -c 'import socket, struct, time
+s = socket.create_connection(("127.0.0.1", 5000))
+s.sendall(bytes(1000000))
+time.sleep(2)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+s.close()'
+```
+
+### Rollback to 2.1.1 and back
+
+Needs the saved `diode-send` and `diode-receive` binaries of 2.1.1 and the
+`ansible/` directory at tag `stable-2.1.1`. Both sides in one maintenance window.
+
+| Step | Command | Expected | Result |
+|------|---------|----------|--------|
+| 2.6.1 | ["Rolling back to 2.1.1"](../ansible/README.md#rolling-back-to-211), both sides | the play succeeds; the receiver is restarted | |
+| 2.6.2 | `systemctl cat lidi-send` / `lidi-receive` | `ExecStart` runs `diode-send` / `diode-receive` | |
+| 2.6.3 | the test transfer | equal checksums | |
+| 2.6.4 | upgrade again: `ansible-playbook -i inventory.yml site.yml`, per side with `--limit` | the play succeeds, both restart | |
+| 2.6.5 | the test transfer; 2.0.2 and 2.0.4 | all pass | |
+
+### Source install method (only if it will be used)
+
+Skip, and write "not used", when both sides install a binary.
+
+| Step | Command | Expected | Result |
+|------|---------|----------|--------|
+| 2.7.1 | `ansible-playbook` with `lidi_install_method: source` and `lidi_source_version` set to the accepted commit | builds on the target; the service is active | |
+| 2.7.2 | the same command again | nothing is rebuilt into place and nothing restarts (`lidi_uptime_seconds` keeps rising) | |
+| 2.7.3 | the test transfer | equal checksums | |
+
+## What has only been tested in containers
+
+Everything before Part 2 ran on one machine, over a loopback interface or a
+Docker network. **Not shown until Part 2 is filled in:**
+
+- the real link: fiber, network cards, their drivers and rings, the diode itself;
+- throughput at the target rate, and loss at that rate;
+- static ARP on a link with no return path, after a reboot and after unplugging;
+- the boot order of the units: `lidi-static-neigh` waits for its interface's
+  device, which containers do not have;
+- `net.core.rmem_max` raised on a real host;
+- a power cut: no process can then reset the consumer's connection;
+- the rollback on real servers, and the source install on them;
+- the alerts reaching a person.
+
+Also known:
+
+- A block lost just before the link goes idle can leave both loss counters at 0;
+  `LidiTransfersAborted` shows it.
+- `lidi_receive_blocks_lost` can count a block that was delivered after all: one
+  that had enough packets to be decoded, but not enough to be decoded at once,
+  when the link went idle.
+- The heartbeat period must stay above the reset timeout (5 s and 2 s by
+  default). With heartbeats more often than that, a link with a lost block never
+  looks idle, and data behind the block waits until 127 more blocks have come.
+- aarch64 builds were tested by emulation only.
+
+## Results
+
+| Part | Date | Commit | Run by | Result | Notes |
+|------|------|--------|--------|--------|-------|
+| 1. Soak, 8 hours | | | | | |
+| 2.0 Deployment | | | | | |
+| 2.1 LOW reboot, static ARP | | | | | |
+| 2.2 Cable pulled | | | | | |
+| 2.3 HIGH reboot | | | | | |
+| 2.4 24 hours | | | | | |
+| 2.5 Alerts | | | | | |
+| 2.6 Rollback and back | | | | | |
+| 2.7 Source install | | | | | |

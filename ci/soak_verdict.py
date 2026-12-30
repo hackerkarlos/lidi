@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""Judge a soak run from what soak.py wrote: PASS only if every rule holds.
+
+    python3 ci/soak_verdict.py <results directory>
+
+Anything missing or unreadable is a failure, never a rule that is silently not applied.
+"""
+
+import collections
+import json
+import statistics
+import sys
+from pathlib import Path
+
+ROLES = ('send', 'receive')
+# The size a completed transfer must reach at least once, and the size a small one must not pass.
+LARGE = 500_000_000
+SMALL = 65_536
+# Load time is cut in eighths: an 8-hour run gives hours.
+PARTS = 8
+MEMORY_TOLERANCE = 0.10
+# Of what the two clients would deliver at their configured rate.
+LEAST_LOAD = 0.5
+# The counters that show that data was lost: blocks on the receiver, datagrams on the sender.
+LOSS_COUNTERS = (('receive', 'blocks_lost'), ('receive', 'decode_failed'), ('send', 'udp_errors'))
+SAMPLE_FIELDS = ('rss', 'pid', 'uptime', 'started', 'finished', 'aborted', 'active')
+
+
+class Unreadable(Exception):
+    pass
+
+
+def load(directory):
+    def parse(name, text):
+        try:
+            return json.loads(text)
+        except ValueError:
+            raise Unreadable(f'{name}: a line is not JSON: {text[:80]!r}') from None
+
+    def read(name):
+        try:
+            return (directory / name).read_text()
+        except OSError as error:
+            raise Unreadable(f'{name}: {error}') from None
+
+    run = {'config': parse('config.json', read('config.json'))}
+    for part in ('events', 'samples', 'transfers'):
+        run[part] = [parse(f'{part}.jsonl', line)
+                     for line in read(f'{part}.jsonl').splitlines()]
+    return run
+
+
+def evaluate(directory):
+    """(problems, summary) of the run in `directory`. No problem is a pass."""
+    try:
+        run = load(Path(directory))
+        return judge(run)
+    except Unreadable as error:
+        return [str(error)], {}
+    except (KeyError, TypeError, IndexError, AttributeError) as error:
+        return [f'the results are incomplete or malformed: {error!r}'], {}
+
+
+def judge(run):
+    config = run['config']
+    problems = []
+    end = check_events(config, run['events'], problems)
+    samples = check_samples(config, run['samples'], problems)
+    summary = check_transfers(config, run['transfers'], samples, problems)
+    summary.update(check_memory(config, samples, problems))
+    if end:
+        summary.update(check_netem(config, end, problems))
+        # Not rules: they tell why blocks were lost, if any were.
+        summary.update(rmem_max=config.get('rmem_max'),
+                       udp_rcvbuf_errors=end.get('udp_rcvbuf_errors'))
+    return problems, summary
+
+
+def check_events(config, events, problems):
+    names = [e['event'] for e in events]
+    if names != ['start', 'end']:
+        problems.append(f'events are {names}, expected one start and then one end '
+                        '(no end: the run was killed or is still going)')
+        return None
+    end = events[1]
+    if end['reason'] != 'duration':
+        problems.append(f'the run ended for {end["reason"]!r}, not after its duration')
+    if end['load_seconds'] < config['duration']:
+        problems.append(f'load ran {end["load_seconds"]} s of {config["duration"]} s')
+    for role in ROLES:
+        if end['alive'][role] is not True:
+            problems.append(f'lidi-{role} was not running at the end')
+    return end
+
+
+def check_samples(config, samples, problems):
+    """The samples that are complete, after checking that none is missing."""
+    interval, duration = config['interval'], config['duration']
+    complete = []
+    for sample in samples:
+        missing = [f'{role} {field}' for role in ROLES for field in SAMPLE_FIELDS
+                   if sample.get(role, {}).get(field) is None]
+        missing += [f'{role} {name}' for role, name in LOSS_COUNTERS
+                    if sample.get(role, {}).get(name) is None]
+        if missing:
+            problems.append(f'sample at {sample.get("t")} s lacks {", ".join(missing[:4])}')
+        else:
+            complete.append(sample)
+
+    times = [s['t'] for s in complete]
+    if len(times) < 0.9 * duration / interval or not times \
+            or times[0] > 3 * interval or times[-1] < duration - 3 * interval:
+        problems.append(f'{len(times)} samples from {times[:1]} to {times[-1:]} s do not cover '
+                        f'{duration} s every {interval} s')
+    gaps = [b - a for a, b in zip(times, times[1:]) if b - a > 3 * interval]
+    if gaps:
+        problems.append(f'gap of {max(gaps):.0f} s between samples')
+
+    for role in ROLES:
+        if len({s[role]['pid'] for s in complete}) > 1:
+            problems.append(f'lidi-{role} restarted: its process id changed')
+        uptimes = [s[role]['uptime'] for s in complete]
+        if any(b < a for a, b in zip(uptimes, uptimes[1:])):
+            problems.append(f'lidi-{role} restarted: its uptime went back')
+        if any(s[role]['rss'] <= 0 for s in complete):
+            problems.append(f'lidi-{role} has a sample with no rss')
+    return complete
+
+
+def loss_increments(samples):
+    """(from, to, count) for each pair of samples between which a loss counter rose."""
+    increments = []
+    previous_time, previous = 0, 0
+    for sample in samples:
+        total = sum(sample[role][name] for role, name in LOSS_COUNTERS)
+        if total > previous:
+            increments.append((previous_time, sample['t'], total - previous))
+        previous_time, previous = sample['t'], total
+    return increments
+
+
+def check_transfers(config, transfers, samples, problems):
+    sent, received, unidentified = {}, collections.defaultdict(list), []
+    for record in transfers:
+        key = (record['client'], record['n'])
+        if record['type'] == 'sent':
+            sent[key] = record
+        elif record['client'] is None:
+            unidentified.append(record)
+        else:
+            received[key].append(record)
+
+    complete, aborted, missing = [], [], []
+    for record in unidentified:
+        # A reset before the 32 bytes that name a transfer is an abort like any other.
+        if record['end'] == 'reset' and record['bad_offset'] is None:
+            aborted.append(record)
+        else:
+            problems.append(f'WRONG DATA: a connection carried unknown data: {record}')
+    for key, records in received.items():
+        source = sent.get(key)
+        if source is None:
+            problems.append(f'the consumer got transfer {key}, which was never sent')
+            continue
+        if len(records) > 1:
+            problems.append(f'transfer {key} was delivered {len(records)} times')
+        for record in records:
+            whole = (record['bytes'], record['sha256']) == (source['size'], source['sha256'])
+            if record['bad_offset'] is not None or record['bytes'] > source['size'] \
+                    or record['end'] == 'eof' and not whole:
+                problems.append(f'WRONG DATA in transfer {key}: {record}')
+            elif record['end'] == 'eof':
+                complete.append((key, source, record))
+            elif record['end'] == 'reset':
+                aborted.append(record)
+            else:
+                problems.append(f'transfer {key} ended with {record["end"]!r}')
+    for key, source in sent.items():
+        if source['error'] is not None:
+            problems.append(f'could not send transfer {key}: {source["error"]}')
+        elif key not in received:
+            missing.append(source)
+    # Each unnamed reset stands for one transfer that left no other trace.
+    unexplained_missing = missing[len([r for r in aborted if r['client'] is None]):]
+
+    increments = loss_increments(samples)
+    window = 3 * config['interval']
+
+    def explained(t):
+        return any(to >= t - config['abort_timeout'] - window and since <= t + window
+                   for since, to, _ in increments)
+
+    for record in aborted:
+        if not explained(record['t']):
+            problems.append(f'no loss counter rose near the abort at {record["t"]} s: {record}')
+    for source in unexplained_missing:
+        if not explained(source['t']):
+            problems.append(f'transfer ({source["client"]}, {source["n"]}) never reached the '
+                            'consumer and no loss counter rose near it')
+    lost = sum(count for _, _, count in increments)
+    # A lost block aborts at most the two transfers under way.
+    if len(aborted) + len(unexplained_missing) > 2 * lost:
+        problems.append(f'no loss counter accounts for {len(aborted)} aborted and '
+                        f'{len(unexplained_missing)} missing transfers: {lost} blocks lost')
+
+    check_coverage(config, complete, problems)
+    check_load(config, complete, problems)
+    if samples:
+        check_counters(samples[-1], sent, complete, aborted, problems)
+    return {'sent': len(sent), 'complete': len(complete), 'aborted': len(aborted),
+            'missing': len(missing), 'lost_blocks': lost,
+            'complete_bytes': sum(source['size'] for _, source, _ in complete),
+            'largest': max((source['size'] for _, source, _ in complete), default=0),
+            'smallest': min((source['size'] for _, source, _ in complete), default=0)}
+
+
+def check_coverage(config, complete, problems):
+    """Both clients, all of the time, small and large files."""
+    for client in (0, 1):
+        if not any(key[0] == client for key, _, _ in complete):
+            problems.append(f'client {client} completed no transfer')
+    part = config['duration'] / PARTS
+    for number in range(PARTS):
+        if not any(number * part <= record['t'] < (number + 1) * part
+                   for _, _, record in complete):
+            problems.append(f'no transfer completed between {number * part:.0f} and '
+                            f'{(number + 1) * part:.0f} s')
+    sizes = [source['size'] for _, source, _ in complete]
+    if not any(size >= LARGE for size in sizes):
+        problems.append(f'no file of at least {LARGE} bytes completed')
+    if not any(size <= SMALL for size in sizes):
+        problems.append(f'no file of at most {SMALL} bytes completed')
+
+
+def check_load(config, complete, problems):
+    delivered = sum(source['size'] for _, source, _ in complete)
+    least = LEAST_LOAD * 2 * config['rate_per_client'] * config['duration']
+    if delivered < least:
+        problems.append(f'delivered only {delivered} bytes, fewer than {least:.0f}: '
+                        'the load was far below the configured rate')
+
+
+def check_counters(last, sent, complete, aborted, problems):
+    for role in ROLES:
+        side = last[role]
+        if side['started'] != side['finished'] + side['aborted']:
+            problems.append(f'lidi-{role}: started {side["started"]} is not finished '
+                            f'{side["finished"]} + aborted {side["aborted"]}')
+        if side['active'] != 0:
+            problems.append(f'lidi-{role}: {side["active"]} transfers still active')
+    accepted = sum(source['error'] is None for source in sent.values())
+    send, receive = last['send'], last['receive']
+    if (send['finished'], send['aborted']) != (accepted, 0):
+        problems.append(f'lidi-send finished {send["finished"]} and aborted {send["aborted"]} '
+                        f'of {accepted} transfers sent')
+    if (receive['finished'], receive['aborted']) != (len(complete), len(aborted)):
+        problems.append(f'lidi-receive finished {receive["finished"]} and aborted '
+                        f'{receive["aborted"]}; the consumer saw {len(complete)} complete '
+                        f'and {len(aborted)} reset')
+
+
+def check_memory(config, samples, problems):
+    """Mean rss of the last eighth against that of the second one."""
+    part = config['duration'] / PARTS
+    summary = {}
+    for role in ROLES:
+        def mean(number):
+            values = [s[role]['rss'] for s in samples
+                      if number * part <= s['t'] < (number + 1) * part]
+            return statistics.fmean(values) if values else None
+        second, last = mean(1), mean(PARTS - 1)
+        if not second or not last:
+            problems.append(f'no rss samples of lidi-{role} to compare')
+            continue
+        change = last / second - 1
+        summary[f'{role}_rss_second'] = round(second)
+        summary[f'{role}_rss_last'] = round(last)
+        summary[f'{role}_rss_max'] = max(s[role]['rss'] for s in samples)
+        if abs(change) > MEMORY_TOLERANCE:
+            problems.append(f'lidi-{role} memory changed by {change:+.1%}: {second:.0f} bytes '
+                            f'in the second part, {last:.0f} in the last')
+    return summary
+
+
+def check_netem(config, end, problems):
+    """The loss must have happened, at about the configured rate."""
+    wanted = config['loss_percent']
+    sent, dropped = end['netem']['sent'], end['netem']['dropped']
+    percent = 100 * dropped / (sent + dropped) if sent + dropped else 0
+    if wanted <= 0 or not wanted / 2 <= percent <= wanted * 2:
+        problems.append(f'netem dropped {dropped} of {sent + dropped} packets '
+                        f'({percent:.3f} %), expected about {wanted} %')
+    return {'packets': sent + dropped, 'packets_dropped': dropped,
+            'loss_percent': round(percent, 4)}
+
+
+def main(arguments):
+    if len(arguments) != 1:
+        print(__doc__, file=sys.stderr)
+        return 2
+    problems, summary = evaluate(arguments[0])
+    for name, value in summary.items():
+        print(f'{name:18} {value}')
+    for problem in problems[:50]:
+        print(f'FAIL: {problem}')
+    if len(problems) > 50:
+        print(f'... and {len(problems) - 50} more')
+    print('VERDICT: FAIL' if problems else 'VERDICT: PASS')
+    return 1 if problems else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
