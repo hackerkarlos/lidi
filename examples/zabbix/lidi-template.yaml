@@ -110,6 +110,21 @@ zabbix_export:
                 - 'lidi_uptime_seconds'
                 - value
                 - ''
+        - uuid: 0c1b6a40f3c04a7a9a4f3b1f2d6e8c51
+          name: 'lidi: start time'
+          type: DEPENDENT
+          key: 'lidi.start_time'
+          value_type: FLOAT
+          units: 'unixtime'
+          master_item:
+            key: lidi.metrics.raw
+          description: 'When the process started. Another value means that it was restarted.'
+          preprocessing:
+            - type: PROMETHEUS_PATTERN
+              parameters:
+                - 'lidi_start_time_seconds'
+                - value
+                - ''
       discovery_rules:
         - uuid: 3fbda8b3dc3746cab296f032a7be4b3f
           name: 'lidi: transfer outcomes'
@@ -336,7 +351,7 @@ zabbix_export:
       priority: AVERAGE
       description: 'No metrics for 2 minutes: lidi is down, prometheus_listen is not set, or the macros point at the wrong address.'
     - uuid: fb800d6a3aec4c1394027d27ac130549
-      expression: 'changecount(/lidi diode/lidi.uptime,15m,"dec")>0'
+      expression: 'changecount(/lidi diode/lidi.start_time,15m)>0'
       name: 'lidi: restarted on {HOST.NAME}'
       priority: WARNING
-      description: 'The uptime of lidi fell in the last 15 minutes: it restarted, as planned or after a failure. A transfer under way is lost, and the side that restarted does not count it: check the journal and send it again.'
+      description: 'The start time of lidi changed in the last 15 minutes: it restarted, as planned or after a failure. A transfer under way is lost, and the side that restarted does not count it: check the journal and send it again.'

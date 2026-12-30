@@ -207,6 +207,8 @@ tests:
         values: '3x12 0x107'
       - series: 'lidi_receive_blocks_decode_failed{job="lidi", instance="high:9002"}'
         values: '7x12 0x107'
+      - series: 'lidi_uptime_seconds{job="lidi", instance="high:9002", role="receive"}'
+        values: '1000+5x12 0+5x107'
     alert_rule_test:
       - {eval_time: 1m, alertname: LidiBlocksLost, exp_alerts: []}
       - {eval_time: 1m10s, alertname: LidiBlocksLost, exp_alerts: []}
@@ -262,6 +264,10 @@ tests:
         values: '2x12 0x227'
       - series: 'lidi_transfers_total{job="lidi", instance="low:9001", role="send", result="aborted"}'
         values: '4x12 0x227'
+      - series: 'lidi_uptime_seconds{job="lidi", instance="high:9002", role="receive"}'
+        values: '1000+5x12 0+5x227'
+      - series: 'lidi_uptime_seconds{job="lidi", instance="low:9001", role="send"}'
+        values: '1000+5x12 0+5x227'
     alert_rule_test:
       # before the restart: old counts alone raise nothing
       - {eval_time: 1m, alertname: LidiTransfersAborted, exp_alerts: []}
@@ -294,6 +300,8 @@ tests:
         values: '9x12 0x107'
       - series: 'lidi_error_udp_packets{job="lidi", instance="low2:9001"}'
         values: '0x120'
+      - series: 'lidi_uptime_seconds{job="lidi", instance="low:9001", role="send"}'
+        values: '1000+5x12 0+5x107'
     alert_rule_test:
       # before the restart: old counts alone raise nothing
       - {eval_time: 1m, alertname: LidiSendErrors, exp_alerts: []}
@@ -325,6 +333,8 @@ tests:
         values: '9x12 0x107'
       - series: 'lidi_receive_packets_malformed{job="lidi", instance="high2:9002"}'
         values: '0x120'
+      - series: 'lidi_uptime_seconds{job="lidi", instance="high:9002", role="receive"}'
+        values: '1000+5x12 0+5x107'
     alert_rule_test:
       # before the restart: old counts alone raise nothing
       - {eval_time: 1m, alertname: LidiMalformedPackets, exp_alerts: []}
@@ -345,7 +355,7 @@ tests:
           - exp_labels: {job: lidi, instance: 'high:9002', severity: warning}
             exp_annotations:
               summary: 'lidi-receive could not queue blocks for a transfer at high:9002'
-              description: 'The consumer reads too slowly, the consumer is down or closed the connection, or the transfer is for an endpoint that lidi-receive is not configured with. The transfer is aborted.'
+              description: 'The consumer reads too slowly, too many blocks wait for all consumers together, the consumer is down or closed the connection, or the transfer is for an endpoint that lidi-receive is not configured with. The transfer is aborted.'
               runbook: 'doc/RUNBOOK.md#lidiclientqueuefull'
       - {eval_time: 6m, alertname: LidiClientQueueFull, exp_alerts: []}
 
@@ -356,6 +366,8 @@ tests:
         values: '9x12 0x107'
       - series: 'lidi_receive_client_queue_full{job="lidi", instance="high2:9002"}'
         values: '0x120'
+      - series: 'lidi_uptime_seconds{job="lidi", instance="high:9002", role="receive"}'
+        values: '1000+5x12 0+5x107'
     alert_rule_test:
       # before the restart: old counts alone raise nothing
       - {eval_time: 1m, alertname: LidiClientQueueFull, exp_alerts: []}
@@ -373,6 +385,10 @@ tests:
         values: '0x11 1x228'
       - series: 'lidi_uptime_seconds{job="lidi", instance="low:9001", role="send"}'
         values: '_x11 0+5x228'
+      - series: 'lidi_start_time_seconds{job="lidi", instance="high:9002", role="receive"}'
+        values: '500.25x240'
+      - series: 'lidi_start_time_seconds{job="lidi", instance="low:9001", role="send"}'
+        values: '_x11 560.5x228'
     alert_rule_test:
       - {eval_time: 1m, alertname: LidiRestarted, exp_alerts: []}
       - {eval_time: 1m10s, alertname: LidiRestarted, exp_alerts: []}
@@ -388,6 +404,10 @@ tests:
       # down for one scrape
       - series: 'lidi_uptime_seconds{job="lidi", instance="low:9001", role="send"}'
         values: '1000+5x12 stale 3+5x226'
+      - series: 'lidi_start_time_seconds{job="lidi", instance="high:9002", role="receive"}'
+        values: '500.25x12 1063.5x227'
+      - series: 'lidi_start_time_seconds{job="lidi", instance="low:9001", role="send"}'
+        values: '500.25x12 stale 1067.5x226'
     alert_rule_test:
       - {eval_time: 1m, alertname: LidiRestarted, exp_alerts: []}
       - eval_time: 1m15s
@@ -396,12 +416,12 @@ tests:
           - exp_labels: &restarted_high {job: lidi, instance: 'high:9002', role: receive, severity: warning}
             exp_annotations: &restarted_high_text
               summary: 'lidi restarted at high:9002'
-              description: 'The uptime of lidi fell in the last 15 minutes: it restarted, as planned or after a failure. A transfer under way is lost, and the side that restarted does not count it: check the journal and send it again.'
+              description: 'The start time of lidi changed in the last 15 minutes: it restarted, as planned or after a failure. A transfer under way is lost, and the side that restarted does not count it: check the journal and send it again.'
               runbook: 'doc/RUNBOOK.md#lidirestarted'
           - exp_labels: &restarted_low {job: lidi, instance: 'low:9001', role: send, severity: warning}
             exp_annotations: &restarted_low_text
               summary: 'lidi restarted at low:9001'
-              description: 'The uptime of lidi fell in the last 15 minutes: it restarted, as planned or after a failure. A transfer under way is lost, and the side that restarted does not count it: check the journal and send it again.'
+              description: 'The start time of lidi changed in the last 15 minutes: it restarted, as planned or after a failure. A transfer under way is lost, and the side that restarted does not count it: check the journal and send it again.'
               runbook: 'doc/RUNBOOK.md#lidirestarted'
       - eval_time: 15m
         alertname: LidiRestarted
@@ -420,6 +440,8 @@ tests:
         values: '1x3 0 1 0 1 0 1 0 1 0 1 0 1'
       - series: 'lidi_uptime_seconds{job="lidi", instance="high:9002", role="receive"}'
         values: '500+5x3 stale 3 stale 1 stale 2 stale 0 stale 3 stale 1'
+      - series: 'lidi_start_time_seconds{job="lidi", instance="high:9002", role="receive"}'
+        values: '100x3 stale 120 stale 130 stale 140 stale 150 stale 160 stale 170'
     alert_rule_test:
       - {eval_time: 15s, alertname: LidiRestarted, exp_alerts: []}
       - eval_time: 25s
@@ -433,3 +455,176 @@ tests:
           - exp_labels: *restarted_high
             exp_annotations: *restarted_high_text
       - {eval_time: 1m15s, alertname: LidiDown, exp_alerts: []}
+
+  # The new process can be as old as the old one was, or older, at the next scrape.
+  - name: LidiRestarted fires when the uptime at the next scrape is not lower
+    interval: 5s
+    input_series:
+      - series: 'lidi_uptime_seconds{job="lidi", instance="high:9002", role="receive"}'
+        values: '2 2 7+5x20'
+      - series: 'lidi_start_time_seconds{job="lidi", instance="high:9002", role="receive"}'
+        values: '500.25 503.5x21'
+      - series: 'lidi_uptime_seconds{job="lidi", instance="low:9001", role="send"}'
+        values: '1 4+5x21'
+      - series: 'lidi_start_time_seconds{job="lidi", instance="low:9001", role="send"}'
+        values: '500.25 501.5x21'
+    alert_rule_test:
+      - {eval_time: 0s, alertname: LidiRestarted, exp_alerts: []}
+      - eval_time: 10s
+        alertname: LidiRestarted
+        exp_alerts:
+          - exp_labels: *restarted_high
+            exp_annotations: *restarted_high_text
+          - exp_labels: *restarted_low
+            exp_annotations: *restarted_low_text
+
+  # --- A failure before the first scrape -----------------------------------------------
+  # The series starts above 0, so increase() sees nothing: a young process is enough.
+  - name: A count that the first scrape already has raises its alert for the window of the alert
+    interval: 5s
+    input_series:
+      - series: 'lidi_uptime_seconds{job="lidi", instance="high:9002", role="receive"}'
+        values: '10+5x240'
+      - series: 'lidi_uptime_seconds{job="lidi", instance="low:9001", role="send"}'
+        values: '10+5x240'
+      - series: 'lidi_receive_blocks_lost{job="lidi", instance="high:9002"}'
+        values: '1x240'
+      - series: 'lidi_receive_blocks_decode_failed{job="lidi", instance="high:9002"}'
+        values: '1x240'
+      - series: 'lidi_transfers_total{job="lidi", instance="high:9002", role="receive", result="aborted"}'
+        values: '1x240'
+      - series: 'lidi_receive_packets_malformed{job="lidi", instance="high:9002"}'
+        values: '1x240'
+      - series: 'lidi_receive_client_queue_full{job="lidi", instance="high:9002"}'
+        values: '1x240'
+      - series: 'lidi_transfers_total{job="lidi", instance="low:9001", role="send", result="aborted"}'
+        values: '1x240'
+      - series: 'lidi_error_udp_packets{job="lidi", instance="low:9001"}'
+        values: '1x240'
+    alert_rule_test:
+      - &lost_first
+        eval_time: 0s
+        alertname: LidiBlocksLost
+        exp_alerts:
+          - exp_labels: *lost_labels
+            exp_annotations: *lost_annotations
+      - &aborted_first
+        eval_time: 0s
+        alertname: LidiTransfersAborted
+        exp_alerts:
+          - exp_labels: *received_labels
+            exp_annotations: *received_annotations
+          - exp_labels: {job: lidi, instance: 'low:9001', role: send, result: aborted, severity: warning}
+            exp_annotations:
+              summary: 'lidi-send aborted a transfer at low:9001'
+              description: 'lidi-send could not read a source to its end, or could not pass its data on. The source broke the transfer off, or lidi-send failed: this is not a loss on the diode link.'
+              runbook: 'doc/RUNBOOK.md#liditransfersaborted'
+      - &send_errors_first
+        eval_time: 0s
+        alertname: LidiSendErrors
+        exp_alerts:
+          - exp_labels: {job: lidi, instance: 'low:9001', severity: warning}
+            exp_annotations:
+              summary: 'lidi-send cannot send UDP packets at low:9001'
+              description: 'lidi-send failed to send UDP packets in the last 5 minutes. A block that misses more packets than the repair packets cover is lost, and lidi-send still counts its transfer as finished.'
+              runbook: 'doc/RUNBOOK.md#lidisenderrors'
+      - &malformed_first
+        eval_time: 0s
+        alertname: LidiMalformedPackets
+        exp_alerts:
+          - exp_labels: {job: lidi, instance: 'high:9002', severity: warning}
+            exp_annotations:
+              summary: 'lidi-receive drops malformed datagrams at high:9002'
+              description: 'Datagrams that do not have the size this configuration expects: another MTU or lidi version on the sender, or foreign traffic on the port.'
+              runbook: 'doc/RUNBOOK.md#lidimalformedpackets'
+      - &queue_full_first
+        eval_time: 0s
+        alertname: LidiClientQueueFull
+        exp_alerts:
+          - exp_labels: {job: lidi, instance: 'high:9002', severity: warning}
+            exp_annotations:
+              summary: 'lidi-receive could not queue blocks for a transfer at high:9002'
+              description: 'The consumer reads too slowly, too many blocks wait for all consumers together, the consumer is down or closed the connection, or the transfer is for an endpoint that lidi-receive is not configured with. The transfer is aborted.'
+              runbook: 'doc/RUNBOOK.md#lidiclientqueuefull'
+      # uptime 290 s: still within the 5 minutes of these alerts; 310 s: no longer
+      - {<<: *lost_first, eval_time: 4m40s}
+      - {<<: *send_errors_first, eval_time: 4m40s}
+      - {<<: *malformed_first, eval_time: 4m40s}
+      - {<<: *queue_full_first, eval_time: 4m40s}
+      - {eval_time: 5m, alertname: LidiBlocksLost, exp_alerts: []}
+      - {eval_time: 5m, alertname: LidiSendErrors, exp_alerts: []}
+      - {eval_time: 5m, alertname: LidiMalformedPackets, exp_alerts: []}
+      - {eval_time: 5m, alertname: LidiClientQueueFull, exp_alerts: []}
+      # the aborts have 15 minutes
+      - {<<: *aborted_first, eval_time: 14m40s}
+      - {eval_time: 15m, alertname: LidiTransfersAborted, exp_alerts: []}
+
+  - name: A decode failure that the first scrape already has raises LidiBlocksLost
+    interval: 5s
+    input_series:
+      - series: 'lidi_uptime_seconds{job="lidi", instance="high:9002", role="receive"}'
+        values: '10+5x12'
+      - series: 'lidi_receive_blocks_lost{job="lidi", instance="high:9002"}'
+        values: '0x12'
+      - series: 'lidi_receive_blocks_decode_failed{job="lidi", instance="high:9002"}'
+        values: '1x12'
+    alert_rule_test:
+      - *lost_first
+
+  # The counter has the same value in both runs of the process: no reset to see.
+  - name: A count that a restarted process has again raises its alert
+    interval: 5s
+    input_series:
+      - series: 'lidi_uptime_seconds{job="lidi", instance="high:9002", role="receive"}'
+        values: '1000+5x12 2+5x40'
+      - series: 'lidi_receive_blocks_lost{job="lidi", instance="high:9002"}'
+        values: '1x53'
+    alert_rule_test:
+      - {eval_time: 1m, alertname: LidiBlocksLost, exp_alerts: []}
+      - {<<: *lost_first, eval_time: 1m5s}
+
+  # Prometheus that starts long after lidi did.
+  - name: Counts of a process that is older than the window raise nothing at the first scrape
+    interval: 5s
+    input_series:
+      - series: 'lidi_uptime_seconds{job="lidi", instance="high:9002", role="receive"}'
+        values: '100000+5x240'
+      - series: 'lidi_uptime_seconds{job="lidi", instance="low:9001", role="send"}'
+        values: '100000+5x240'
+      - series: 'lidi_receive_blocks_lost{job="lidi", instance="high:9002"}'
+        values: '3x240'
+      - series: 'lidi_receive_blocks_decode_failed{job="lidi", instance="high:9002"}'
+        values: '3x240'
+      - series: 'lidi_transfers_total{job="lidi", instance="high:9002", role="receive", result="aborted"}'
+        values: '3x240'
+      - series: 'lidi_receive_packets_malformed{job="lidi", instance="high:9002"}'
+        values: '3x240'
+      - series: 'lidi_receive_client_queue_full{job="lidi", instance="high:9002"}'
+        values: '3x240'
+      - series: 'lidi_transfers_total{job="lidi", instance="low:9001", role="send", result="aborted"}'
+        values: '3x240'
+      - series: 'lidi_error_udp_packets{job="lidi", instance="low:9001"}'
+        values: '3x240'
+    alert_rule_test:
+      - {eval_time: 0s, alertname: LidiBlocksLost, exp_alerts: []}
+      - {eval_time: 0s, alertname: LidiTransfersAborted, exp_alerts: []}
+      - {eval_time: 0s, alertname: LidiSendErrors, exp_alerts: []}
+      - {eval_time: 0s, alertname: LidiMalformedPackets, exp_alerts: []}
+      - {eval_time: 0s, alertname: LidiClientQueueFull, exp_alerts: []}
+      - {eval_time: 10m, alertname: LidiBlocksLost, exp_alerts: []}
+      - {eval_time: 10m, alertname: LidiTransfersAborted, exp_alerts: []}
+
+  # A young process without a failure.
+  - name: A young process with counters at 0 raises nothing
+    interval: 5s
+    input_series:
+      - series: 'lidi_uptime_seconds{job="lidi", instance="high:9002", role="receive"}'
+        values: '0+5x60'
+      - series: 'lidi_receive_blocks_lost{job="lidi", instance="high:9002"}'
+        values: '0x60'
+      - series: 'lidi_transfers_total{job="lidi", instance="high:9002", role="receive", result="aborted"}'
+        values: '0x60'
+    alert_rule_test:
+      - {eval_time: 0s, alertname: LidiBlocksLost, exp_alerts: []}
+      - {eval_time: 1m, alertname: LidiBlocksLost, exp_alerts: []}
+      - {eval_time: 1m, alertname: LidiTransfersAborted, exp_alerts: []}

@@ -5,8 +5,10 @@
 #
 #   promtool test rules examples/prometheus/lidi-alerts.test.yml
 #
-# `increase()` handles the counter reset of a restart, and every counter used here is
-# exported at 0 from the start, so the first event after a start is seen.
+# `increase()` handles the counter reset of a restart, but it sees nothing when the first
+# scrape already reads a count: every counter rule therefore also fires on any count above
+# 0 while the process is younger than the window of the rule. `* 1` drops the metric name,
+# so that both ways give one alert, not two.
 groups:
   - name: lidi
     rules:
@@ -23,12 +25,12 @@ groups:
       # A restart too short for LidiDown, or a crash loop in which some scrapes succeed.
       # A planned restart raises it too.
       - alert: LidiRestarted
-        expr: resets(lidi_uptime_seconds[15m]) > 0
+        expr: changes(lidi_start_time_seconds[15m]) > 0
         labels:
           severity: warning
         annotations:
           summary: 'lidi restarted at {{ $labels.instance }}'
-          description: 'The uptime of lidi fell in the last 15 minutes: it restarted, as planned or after a failure. A transfer under way is lost, and the side that restarted does not count it: check the journal and send it again.'
+          description: 'The start time of lidi changed in the last 15 minutes: it restarted, as planned or after a failure. A transfer under way is lost, and the side that restarted does not count it: check the journal and send it again.'
           runbook: 'doc/RUNBOOK.md#lidirestarted'
 
       # The heartbeat series is exported by lidi-receive only, and is 0 until the first
@@ -49,7 +51,11 @@ groups:
 
       - alert: LidiBlocksLost
         # Not a sum: that would drop an instance where one of the two series is missing.
-        expr: increase(lidi_receive_blocks_lost[5m]) > 0 or increase(lidi_receive_blocks_decode_failed[5m]) > 0
+        expr: |
+          increase(lidi_receive_blocks_lost[5m]) > 0
+          or increase(lidi_receive_blocks_decode_failed[5m]) > 0
+          or (lidi_receive_blocks_lost > 0) * 1 and on (job, instance) (lidi_uptime_seconds < 300)
+          or (lidi_receive_blocks_decode_failed > 0) * 1 and on (job, instance) (lidi_uptime_seconds < 300)
         labels:
           severity: critical
         annotations:
@@ -59,7 +65,9 @@ groups:
 
       # The receiver's aborts are the catch-all for loss.
       - alert: LidiTransfersAborted
-        expr: increase(lidi_transfers_total{role="receive", result="aborted"}[15m]) > 0
+        expr: |
+          increase(lidi_transfers_total{role="receive", result="aborted"}[15m]) > 0
+          or (lidi_transfers_total{role="receive", result="aborted"} > 0) * 1 and on (job, instance) (lidi_uptime_seconds < 900)
         labels:
           severity: critical
         annotations:
@@ -68,7 +76,9 @@ groups:
           runbook: 'doc/RUNBOOK.md#liditransfersaborted'
 
       - alert: LidiTransfersAborted
-        expr: increase(lidi_transfers_total{role="send", result="aborted"}[15m]) > 0
+        expr: |
+          increase(lidi_transfers_total{role="send", result="aborted"}[15m]) > 0
+          or (lidi_transfers_total{role="send", result="aborted"} > 0) * 1 and on (job, instance) (lidi_uptime_seconds < 900)
         labels:
           severity: warning
         annotations:
@@ -77,7 +87,9 @@ groups:
           runbook: 'doc/RUNBOOK.md#liditransfersaborted'
 
       - alert: LidiSendErrors
-        expr: increase(lidi_error_udp_packets[5m]) > 0
+        expr: |
+          increase(lidi_error_udp_packets[5m]) > 0
+          or (lidi_error_udp_packets > 0) * 1 and on (job, instance) (lidi_uptime_seconds < 300)
         labels:
           severity: warning
         annotations:
@@ -86,7 +98,9 @@ groups:
           runbook: 'doc/RUNBOOK.md#lidisenderrors'
 
       - alert: LidiMalformedPackets
-        expr: increase(lidi_receive_packets_malformed[5m]) > 0
+        expr: |
+          increase(lidi_receive_packets_malformed[5m]) > 0
+          or (lidi_receive_packets_malformed > 0) * 1 and on (job, instance) (lidi_uptime_seconds < 300)
         labels:
           severity: warning
         annotations:
@@ -95,10 +109,12 @@ groups:
           runbook: 'doc/RUNBOOK.md#lidimalformedpackets'
 
       - alert: LidiClientQueueFull
-        expr: increase(lidi_receive_client_queue_full[5m]) > 0
+        expr: |
+          increase(lidi_receive_client_queue_full[5m]) > 0
+          or (lidi_receive_client_queue_full > 0) * 1 and on (job, instance) (lidi_uptime_seconds < 300)
         labels:
           severity: warning
         annotations:
           summary: 'lidi-receive could not queue blocks for a transfer at {{ $labels.instance }}'
-          description: 'The consumer reads too slowly, the consumer is down or closed the connection, or the transfer is for an endpoint that lidi-receive is not configured with. The transfer is aborted.'
+          description: 'The consumer reads too slowly, too many blocks wait for all consumers together, the consumer is down or closed the connection, or the transfer is for an endpoint that lidi-receive is not configured with. The transfer is aborted.'
           runbook: 'doc/RUNBOOK.md#lidiclientqueuefull'

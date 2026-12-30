@@ -106,7 +106,9 @@ on LOW, another on HIGH. Nothing on HIGH can reach LOW.
 The counters are held in memory and start again at 0 with the process. If lidi
 is restarted or dies during a transfer, that transfer is counted nowhere on that
 side. A restart shorter than 2 minutes raises no `LidiDown`: `LidiRestarted`
-reports it.
+reports it. A failure before the first scrape of a new process is not lost: a
+count above 0 raises its alert while the process is younger than the alert's
+window.
 
 ### Prometheus and Grafana
 
@@ -146,7 +148,7 @@ scrapes.
 
 The triggers carry the same signals as the alerts below. A trigger fires when
 its counter increases, and, in the first 5 minutes after a start of lidi (15 for
-aborted transfers), on any count above 0.
+aborted transfers), on any count above 0. The alert rules do the same.
 
 ### Heartbeats switched off
 
@@ -182,8 +184,8 @@ above.
 
 ### LidiRestarted
 
-**Meaning:** the uptime of lidi fell in the last 15 minutes: the process
-restarted. A planned restart raises it too. A transfer that was under way is
+**Meaning:** the start time of lidi (`lidi_start_time_seconds`) changed in the
+last 15 minutes: the process restarted. A planned restart raises it too. A transfer that was under way is
 lost, and the side that restarted does not count it. Zabbix: `restarted`.
 
 **First check:**
@@ -195,10 +197,6 @@ journalctl -u lidi-send --since -20min      # or lidi-receive: why it stopped
 **Fix:** if the restart was not planned, remove its cause (see `LidiDown`).
 Find in the journals of both sides what was under way, and **send it again from
 the source**.
-
-A crash loop in which every successful scrape reads the same uptime is seen
-only while the window still holds a higher one. Look at the journal when a
-target goes up and down.
 
 ### LidiNoHeartbeat
 
