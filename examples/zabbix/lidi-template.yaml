@@ -335,3 +335,8 @@ zabbix_export:
       name: 'lidi: scrape failing on {HOST.NAME}'
       priority: AVERAGE
       description: 'No metrics for 2 minutes: lidi is down, prometheus_listen is not set, or the macros point at the wrong address.'
+    - uuid: fb800d6a3aec4c1394027d27ac130549
+      expression: 'changecount(/lidi diode/lidi.uptime,15m,"dec")>0'
+      name: 'lidi: restarted on {HOST.NAME}'
+      priority: WARNING
+      description: 'The uptime of lidi fell in the last 15 minutes: it restarted, as planned or after a failure. A transfer under way is lost, and the side that restarted does not count it: check the journal and send it again.'

@@ -86,7 +86,7 @@ lidi_send_udp_packets 32672
 **Interpretation:**
 - Increases each time `lidi-send` sends a UDP packet to the receiver
 - One UDP packet per RaptorQ-encoded data or heartbeat block
-- Does NOT reset on restart (monotonic counter)
+- Starts again at 0 when `lidi-send` restarts
 
 **Usage:**
 - Monitor throughput: packets/sec = delta(lidi_send_udp_packets) / time
@@ -451,35 +451,11 @@ lidi_receive_decode_with_n_packets_count 152
 
 ---
 
-## Common Alerting Rules
+## Alerting Rules
 
-### Alert: Sender stuck (no packets sent)
-
-```promql
-# No packets sent in last 5 minutes
-increase(lidi_send_udp_packets[5m]) == 0
-```
-
-### Alert: Receiver data loss
-
-```promql
-# Any blocks failed to decode
-increase(lidi_receive_blocks_decode_failed[5m]) > 0
-```
-
-### Alert: Network unreliability
-
-```promql
-# More than 10% packet loss (repair usage high)
-(lidi_receive_blocks_decoded / lidi_receive_blocks_reassembled) > 0.1
-```
-
-### Alert: TCP output bottleneck
-
-```promql
-# Dispatch queue growing
-increase(lidi_receive_dispatch_queue_len[2m]) > 10
-```
+The alert rules are in
+[`examples/prometheus/lidi-alerts.yml`](../examples/prometheus/lidi-alerts.yml).
+[`RUNBOOK.md`](RUNBOOK.md#alerts) says what to do for each alert.
 
 ---
 

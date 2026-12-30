@@ -20,6 +20,17 @@ groups:
           description: 'Prometheus has not reached the metrics port for 2 minutes: the process is down or restarting in a loop, or nothing serves metrics at this address.'
           runbook: 'doc/RUNBOOK.md#lididown'
 
+      # A restart too short for LidiDown, or a crash loop in which some scrapes succeed.
+      # A planned restart raises it too.
+      - alert: LidiRestarted
+        expr: resets(lidi_uptime_seconds[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: 'lidi restarted at {{ $labels.instance }}'
+          description: 'The uptime of lidi fell in the last 15 minutes: it restarted, as planned or after a failure. A transfer under way is lost, and the side that restarted does not count it: check the journal and send it again.'
+          runbook: 'doc/RUNBOOK.md#lidirestarted'
+
       # The heartbeat series is exported by lidi-receive only, and is 0 until the first
       # heartbeat. 30 s is six times the heartbeat period of the Ansible default (5 s):
       # raise it for a period near or above that. With heartbeats switched off on
@@ -37,7 +48,8 @@ groups:
           runbook: 'doc/RUNBOOK.md#lidinoheartbeat'
 
       - alert: LidiBlocksLost
-        expr: increase(lidi_receive_blocks_lost[5m]) + increase(lidi_receive_blocks_decode_failed[5m]) > 0
+        # Not a sum: that would drop an instance where one of the two series is missing.
+        expr: increase(lidi_receive_blocks_lost[5m]) > 0 or increase(lidi_receive_blocks_decode_failed[5m]) > 0
         labels:
           severity: critical
         annotations:

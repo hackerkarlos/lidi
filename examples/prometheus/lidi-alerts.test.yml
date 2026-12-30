@@ -119,6 +119,7 @@ tests:
       - {eval_time: 20m, alertname: LidiSendErrors, exp_alerts: []}
       - {eval_time: 20m, alertname: LidiMalformedPackets, exp_alerts: []}
       - {eval_time: 20m, alertname: LidiClientQueueFull, exp_alerts: []}
+      - {eval_time: 20m, alertname: LidiRestarted, exp_alerts: []}
 
   # --- LidiBlocksLost ------------------------------------------------------------------
   - name: LidiBlocksLost fires from the first lost block, for 5 minutes
@@ -152,6 +153,45 @@ tests:
         values: '0x40'
       - series: 'lidi_receive_blocks_decode_failed{job="lidi", instance="high:9002"}'
         values: '0x2 1x37'
+    alert_rule_test:
+      - eval_time: 15s
+        alertname: LidiBlocksLost
+        exp_alerts:
+          - exp_labels: *lost_labels
+            exp_annotations: *lost_annotations
+
+  # Each counter alone, the other series absent: it must not hide the one that is there.
+  - name: LidiBlocksLost fires on lost blocks without the decode failure series
+    interval: 5s
+    input_series:
+      - series: 'lidi_receive_blocks_lost{job="lidi", instance="high:9002"}'
+        values: '0x2 1x37'
+    alert_rule_test:
+      - eval_time: 15s
+        alertname: LidiBlocksLost
+        exp_alerts:
+          - exp_labels: *lost_labels
+            exp_annotations: *lost_annotations
+
+  - name: LidiBlocksLost fires on decode failures without the lost block series
+    interval: 5s
+    input_series:
+      - series: 'lidi_receive_blocks_decode_failed{job="lidi", instance="high:9002"}'
+        values: '0x2 1x37'
+    alert_rule_test:
+      - eval_time: 15s
+        alertname: LidiBlocksLost
+        exp_alerts:
+          - exp_labels: *lost_labels
+            exp_annotations: *lost_annotations
+
+  - name: LidiBlocksLost raises one alert when both counters increase
+    interval: 5s
+    input_series:
+      - series: 'lidi_receive_blocks_lost{job="lidi", instance="high:9002"}'
+        values: '0x2 1x37'
+      - series: 'lidi_receive_blocks_decode_failed{job="lidi", instance="high:9002"}'
+        values: '0x2 5x37'
     alert_rule_test:
       - eval_time: 15s
         alertname: LidiBlocksLost
@@ -321,3 +361,75 @@ tests:
       - {eval_time: 1m, alertname: LidiClientQueueFull, exp_alerts: []}
       - {eval_time: 1m10s, alertname: LidiClientQueueFull, exp_alerts: []}
       - {eval_time: 10m, alertname: LidiClientQueueFull, exp_alerts: []}
+
+  # --- LidiRestarted -------------------------------------------------------------------
+  - name: LidiRestarted stays silent in steady running and on the first start
+    interval: 5s
+    input_series:
+      - series: 'lidi_uptime_seconds{job="lidi", instance="high:9002", role="receive"}'
+        values: '1000+5x240'
+      # Prometheus runs before lidi-send does: down, then the first start
+      - series: 'up{job="lidi", instance="low:9001"}'
+        values: '0x11 1x228'
+      - series: 'lidi_uptime_seconds{job="lidi", instance="low:9001", role="send"}'
+        values: '_x11 0+5x228'
+    alert_rule_test:
+      - {eval_time: 1m, alertname: LidiRestarted, exp_alerts: []}
+      - {eval_time: 1m10s, alertname: LidiRestarted, exp_alerts: []}
+      - {eval_time: 10m, alertname: LidiRestarted, exp_alerts: []}
+      - {eval_time: 20m, alertname: LidiRestarted, exp_alerts: []}
+
+  - name: LidiRestarted fires on both sides after one restart, for 15 minutes
+    interval: 5s
+    input_series:
+      # back before the next scrape
+      - series: 'lidi_uptime_seconds{job="lidi", instance="high:9002", role="receive"}'
+        values: '1000+5x12 2+5x227'
+      # down for one scrape
+      - series: 'lidi_uptime_seconds{job="lidi", instance="low:9001", role="send"}'
+        values: '1000+5x12 stale 3+5x226'
+    alert_rule_test:
+      - {eval_time: 1m, alertname: LidiRestarted, exp_alerts: []}
+      - eval_time: 1m15s
+        alertname: LidiRestarted
+        exp_alerts:
+          - exp_labels: &restarted_high {job: lidi, instance: 'high:9002', role: receive, severity: warning}
+            exp_annotations: &restarted_high_text
+              summary: 'lidi restarted at high:9002'
+              description: 'The uptime of lidi fell in the last 15 minutes: it restarted, as planned or after a failure. A transfer under way is lost, and the side that restarted does not count it: check the journal and send it again.'
+              runbook: 'doc/RUNBOOK.md#lidirestarted'
+          - exp_labels: &restarted_low {job: lidi, instance: 'low:9001', role: send, severity: warning}
+            exp_annotations: &restarted_low_text
+              summary: 'lidi restarted at low:9001'
+              description: 'The uptime of lidi fell in the last 15 minutes: it restarted, as planned or after a failure. A transfer under way is lost, and the side that restarted does not count it: check the journal and send it again.'
+              runbook: 'doc/RUNBOOK.md#lidirestarted'
+      - eval_time: 15m
+        alertname: LidiRestarted
+        exp_alerts:
+          - exp_labels: *restarted_high
+            exp_annotations: *restarted_high_text
+          - exp_labels: *restarted_low
+            exp_annotations: *restarted_low_text
+      - {eval_time: 17m, alertname: LidiRestarted, exp_alerts: []}
+
+  # Some scrapes succeed, so LidiDown never has its 2 minutes.
+  - name: LidiRestarted fires in a crash loop, which LidiDown does not see
+    interval: 5s
+    input_series:
+      - series: 'up{job="lidi", instance="high:9002"}'
+        values: '1x3 0 1 0 1 0 1 0 1 0 1 0 1'
+      - series: 'lidi_uptime_seconds{job="lidi", instance="high:9002", role="receive"}'
+        values: '500+5x3 stale 3 stale 1 stale 2 stale 0 stale 3 stale 1'
+    alert_rule_test:
+      - {eval_time: 15s, alertname: LidiRestarted, exp_alerts: []}
+      - eval_time: 25s
+        alertname: LidiRestarted
+        exp_alerts:
+          - exp_labels: *restarted_high
+            exp_annotations: *restarted_high_text
+      - eval_time: 1m15s
+        alertname: LidiRestarted
+        exp_alerts:
+          - exp_labels: *restarted_high
+            exp_annotations: *restarted_high_text
+      - {eval_time: 1m15s, alertname: LidiDown, exp_alerts: []}

@@ -24,6 +24,9 @@ journalctl -u lidi-send -f
 systemctl restart lidi-send         # after a change of its configuration
 ```
 
+A restart loses the transfers under way, and raises `LidiRestarted` for 15
+minutes. Restart when nothing is being sent.
+
 ### By hand
 
 Build on Linux, with Rust 1.96 or later and the OpenSSL development package:
@@ -102,8 +105,8 @@ on LOW, another on HIGH. Nothing on HIGH can reach LOW.
 
 The counters are held in memory and start again at 0 with the process. If lidi
 is restarted or dies during a transfer, that transfer is counted nowhere on that
-side, and a restart shorter than 2 minutes raises no `LidiDown`. Look in the
-journal for restarts.
+side. A restart shorter than 2 minutes raises no `LidiDown`: `LidiRestarted`
+reports it.
 
 ### Prometheus and Grafana
 
@@ -176,6 +179,26 @@ above.
   address yet; it keeps retrying.
 - The service runs but the port does not answer: `prometheus_listen` is not set,
   or differs from the scrape target.
+
+### LidiRestarted
+
+**Meaning:** the uptime of lidi fell in the last 15 minutes: the process
+restarted. A planned restart raises it too. A transfer that was under way is
+lost, and the side that restarted does not count it. Zabbix: `restarted`.
+
+**First check:**
+
+```bash
+journalctl -u lidi-send --since -20min      # or lidi-receive: why it stopped
+```
+
+**Fix:** if the restart was not planned, remove its cause (see `LidiDown`).
+Find in the journals of both sides what was under way, and **send it again from
+the source**.
+
+A crash loop in which every successful scrape reads the same uptime is seen
+only while the window still holds a higher one. Look at the journal when a
+target goes up and down.
 
 ### LidiNoHeartbeat
 

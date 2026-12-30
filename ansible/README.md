@@ -329,13 +329,22 @@ applies its larger kernel buffer.
 
 ## Observability
 
-Set `lidi_http_addr` to serve Prometheus metrics on `/metrics`:
+Set the host variable `lidi_http_addr` to serve Prometheus metrics on
+`/metrics`. By convention the sender uses port 9001 and the receiver 9002:
 
 ```yaml
-lidi_http_addr: "127.0.0.1:9001"
+lidi_send:
+  hosts:
+    diode-low.example.internal:
+      lidi_http_addr: "127.0.0.1:9001"
+lidi_receive:
+  hosts:
+    diode-high.example.internal:
+      lidi_http_addr: "127.0.0.1:9002"
 ```
 
-The metrics are listed in `doc/prometheus_metrics.md`.
+The metrics are listed in `doc/prometheus_metrics.md`, and `doc/RUNBOOK.md` says
+how to monitor them.
 
 > **Bind to `127.0.0.1` or put it behind a reverse proxy.** The endpoint has no
 > authentication and no TLS.
