@@ -320,6 +320,9 @@ where
                         oe.get_mut().ended |= matches!(block_type, protocol::BlockType::End);
                         // An abort ends the transfer, so it must arrive.
                         let is_abort = matches!(block_type, protocol::BlockType::Abort);
+                        if is_abort {
+                            oe.get().free_blocks(&receiver.block_places);
+                        }
                         let block = with_place(&receiver.block_places, block, is_abort);
                         if let Err(e) = block.and_then(|block| {
                             oe.get().sendq.try_send(block).map_err(QueueError::Channel)

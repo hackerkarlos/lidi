@@ -3,6 +3,8 @@
   source --TCP 4000--> lidi-send --UDP 5000--> lidi-receive --TCP 6000--> consumer
 """
 
+import socket
+import struct
 import threading
 import time
 
@@ -91,9 +93,15 @@ def step_goes_on(context):
 
 @when('a source sends 8 MB to the held connection and stays open')
 def step_stays_open(context):
-    source = connect_source(context)
+    source = context.source_socket = connect_source(context)
     context.add_cleanup(source.close)
     send_at_rate(context, source, numbered_records('held', 8_000_000))
+
+
+@when('that source dies')
+def step_source_dies(context):
+    context.source_socket.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
+    context.source_socket.close()
 
 
 @when('a source sends 8 MB while no worker is free')

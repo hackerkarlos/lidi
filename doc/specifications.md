@@ -100,7 +100,7 @@
 - `lidi-send` starts `max_clients` server worker threads, each waiting on the bounded `for_server` channel
 - `lidi-receive` dispatch worker routes blocks to active clients via a `HashMap<ClientId, Sender<Block>>`
 - A `Start` block creates a new per-client channel; `End` or `Abort` closes it
-- `max_queued_blocks` (default: 0, no limit) limits the decoded blocks that wait for all clients together, wherever they wait. A block that would exceed it aborts its transfer, whose waiting blocks are dropped at once, also if no worker has taken it yet. When a lost block or a new session aborts transfers, their waiting blocks are dropped too, except those of a transfer whose `End` has arrived
+- `max_queued_blocks` (default: 0, no limit) limits the decoded blocks that wait for all clients together, wherever they wait. A block that would exceed it aborts its transfer, whose waiting blocks are dropped at once, also if no worker has taken it yet. When the source, a lost block or a new session aborts transfers, their waiting blocks are dropped too, except those of a transfer whose `End` has arrived
 - `clients_queue_size` (default: 0, no limit) limits the transfers that wait for a worker. One more is rejected, and counts as started and aborted. The dispatch worker never waits for a client or a worker
 
 ---

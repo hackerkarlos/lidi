@@ -46,6 +46,17 @@ Feature: The blocks that wait in lidi-receive have a limit
     And the receiver counts 2 started, 1 finished, 1 aborted and 0 active
     And no block waits
 
+  Scenario: A source that dies frees the blocks of a stalled consumer
+    Given a diode to a consumer that holds its first connection, with 2 clients at a time and a limit of 600 blocks
+    When a source sends 8 MB to the held connection and stays open
+    Then more than 100 blocks wait
+    When that source dies
+    Then at most 2 blocks wait
+    And the next transfer arrives complete
+    And the held connection ends in reset
+    And the receiver counts 2 started, 1 finished, 1 aborted and 0 active
+    And no block waits
+
   Scenario: A new session leaves a transfer that has arrived in full to its slow consumer
     Given a diode to a consumer that holds its first connection, with 2 clients at a time and a limit of 600 blocks
     When a source sends 8 MB to the held connection
