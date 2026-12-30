@@ -50,12 +50,19 @@ data needs a block that lost all of these, S packets in a row, and a source pack
 `block` below 2 MB, or check that it is the same on both sides. The `hash` option does not
 prevent delivery, it only logs a value to compare with the sender's.
 
-`lidi-receive` resets the consumer's TCP or TLS connection when it cannot deliver a whole
-transfer, also when its process dies; over TLS only a complete transfer ends with
+On Linux and other Unix systems, `lidi-receive` resets the consumer's TCP or TLS connection
+when it cannot deliver a whole transfer, also when its process dies. On Windows no reset is
+made, and a consumer can see a normal end of an incomplete stream; over TLS only a complete transfer ends with
 `close_notify`. Over TCP and TLS alike, data that the consumer sends after `lidi-receive` has
 closed can still reset the connection and cost it the end of a complete stream. Unix sockets
 have no reset, so consumers on `unix:` must check completeness themselves
 (`lidi-file-receive --hash` does).
+
+Set `abort_timeout` on every production receiver, longer than `reset_timeout` (with several
+ports, the start of a transfer can be held until its port has been idle for that long).
+Without it, a transfer whose end block is lost entirely, on a link that then goes idle, stays
+open for ever. Client ids come round after 65536 transfers, and the data of a new transfer
+could then reach the consumer of the old one.
 
 With `abort_timeout`, a TLS consumer that stops reading only at the very end, so that
 `close_notify` cannot be sent, can see its stream stop without it and without a reset: the

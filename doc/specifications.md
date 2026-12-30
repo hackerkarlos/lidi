@@ -102,6 +102,8 @@
 - A `Start` block creates a new per-client channel; `End` or `Abort` closes it
 - `max_queued_blocks` (default: 0, no limit) limits the decoded blocks that wait for all clients together, wherever they wait. A block that would exceed it aborts its transfer, whose waiting blocks are dropped at once, also if no worker has taken it yet. When the source, a lost block or a new session aborts transfers, their waiting blocks are dropped too, except those of a transfer whose `End` has arrived
 - `clients_queue_size` (default: 0, no limit) limits the transfers that wait for a worker. One more is rejected, and counts as started and aborted. The dispatch worker never waits for a client or a worker
+- `max_queued_blocks` bounds memory only together with `clients_queue_size`: each transfer that waits for a worker can cost one block that ends it, beyond the limit, and with `clients_queue_size = 0` their number has no limit
+- A client that does not read keeps up to 2 blocks of a transfer that was given up until `abort_timeout`; without `abort_timeout`, for ever
 
 ---
 
@@ -190,7 +192,9 @@ Example: `tcp[hash=true]:127.0.0.1:4000`
 - **Default:** disabled (no timeout); `0` means the same
 - **Behaviour:** If a client receives no data for this duration, its connection is closed. So is the connection of a TCP, TLS or Unix client that does not accept the connection, does not answer the TLS handshake, or accepts no data for this duration. The limit is on each pause, not on the whole transfer, which a slow client can make much longer than this duration. Over TLS, progress is only seen a record at a time: a TLS client must take at least one record (up to 16 kB) within the duration
 - **Lost starts:** blocks whose `Start` does not arrive for this duration are dropped, and the transfer counts as started and aborted
-- **Choosing a value:** it must be longer than the longest pause a client makes
+- **Choosing a value:** it must be longer than the longest pause a client makes, and longer than `reset_timeout`: with several ports, a `Start` can be held until its port has been idle for `reset_timeout`
+- **Set it on every production receiver:** without it, a transfer whose `End` block is lost entirely, on a link that then goes idle, stays open for ever. Client ids come round after 65536 transfers, and a new transfer could then reach its consumer
+- **Abort as the consumer sees it:** on Linux and other Unix systems, the TCP or TLS connection of a transfer that cannot be delivered whole is reset. On Windows no reset is made, and the consumer can see a normal end. Unix sockets have no reset
 - **Purpose:** Reclaim resources from stale or disconnected downstream clients
 
 ---

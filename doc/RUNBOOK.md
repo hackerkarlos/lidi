@@ -224,12 +224,15 @@ Prometheus or Zabbix server: they must agree.
 
 **Meaning:** packets were lost on the link beyond what the repair packets cover
 (`lidi_receive_blocks_lost`, `lidi_receive_blocks_decode_failed`). The
-transfers under way at that moment were aborted.
+transfers under way at that moment were aborted. `lidi_receive_blocks_lost`
+also counts decoded blocks dropped because the sender's block size was not
+proved to be the same: the journal then says so, and both sides must be checked
+(`lidi_info`).
 
 **First check:** on HIGH:
 
 ```bash
-journalctl -u lidi-receive | grep -E 'lost block|recv buffer'
+journalctl -u lidi-receive | grep -E 'lost |block size|recv buffer'
 nstat -az UdpRcvbufErrors       # datagrams the kernel dropped
 ip -s link show <interface>     # drops and errors of the card
 ```
@@ -252,7 +255,7 @@ the same transfer, so it raises the critical alert too.
 **First check:**
 
 ```bash
-journalctl -u lidi-receive | grep -E 'client [0-9a-f]+|lost block'    # HIGH
+journalctl -u lidi-receive | grep -E 'client [0-9a-f]+|lost '          # HIGH
 journalctl -u lidi-send | grep -E 'client [0-9a-f]+: error'          # LOW
 ```
 
