@@ -1,22 +1,28 @@
-# Sample Prometheus scrape config for a lidi deployment.
+# Sample Prometheus scrape config for lidi 3.1, with the alert rules of
+# examples/prometheus/lidi-alerts.yml.
 #
-# Each side of the diode runs its own observability HTTP server, so each is a
-# separate target. The `role` label is already produced by lidi itself
-# (role="send" / role="receive"), so do not add a colliding `role` here.
+# lidi serves /metrics only when `prometheus_listen` is set in the [send] or
+# [receive] section of its configuration (Ansible: lidi_http_addr).
 #
-# Adjust the targets to match your deployment. In a real diode setup the
-# sender and receiver live on different network sides; you will typically run
-# Prometheus on the same machine as each side and federate, or only scrape one
-# side over the air gap is impossible.
+# On a real diode each side has its own Prometheus. Keep only the target of the
+# side that it runs on: the other one cannot be reached, and LidiDown would fire
+# for it. The job name must stay `lidi`: LidiDown selects on it.
+#
+# lidi already labels its own series with role="send" or role="receive", so do
+# not add a `role` label here.
 
 global:
   scrape_interval: 5s
   evaluation_interval: 15s
+
+# Relative to the directory of this file.
+rule_files:
+  - ../prometheus/lidi-alerts.yml
 
 scrape_configs:
   - job_name: lidi
     metrics_path: /metrics
     static_configs:
       - targets:
-          - "127.0.0.1:8080"  # diode-send  --http-addr 127.0.0.1:8080
-          - "127.0.0.1:8081"  # diode-receive --http-addr 127.0.0.1:8081
+          - "127.0.0.1:9001"  # lidi-send:    prometheus_listen = "127.0.0.1:9001"
+          - "127.0.0.1:9002"  # lidi-receive: prometheus_listen = "127.0.0.1:9002"
