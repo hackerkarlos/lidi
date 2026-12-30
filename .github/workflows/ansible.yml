@@ -3,10 +3,22 @@ name: Ansible
 on:
   push:
     branches: [master, dev]
-    paths: ['ansible/**', '.github/workflows/ansible.yml']
+    paths:
+      - 'ansible/**'
+      # what reads the configuration the playbook writes
+      - 'lidi-receive/src/bin/**'
+      - 'lidi-send/src/bin/**'
+      - 'lidi-command-utils/src/config.rs'
+      - '.github/workflows/ansible.yml'
   # whatever the base branch
   pull_request:
-    paths: ['ansible/**', '.github/workflows/ansible.yml']
+    paths:
+      - 'ansible/**'
+      # what reads the configuration the playbook writes
+      - 'lidi-receive/src/bin/**'
+      - 'lidi-send/src/bin/**'
+      - 'lidi-command-utils/src/config.rs'
+      - '.github/workflows/ansible.yml'
   workflow_dispatch:
 
 permissions:
