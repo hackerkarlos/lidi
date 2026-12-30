@@ -1,3 +1,5 @@
+**This fork:** report a security problem with "Report a vulnerability" on the Security tab of this repository, not in a public issue and not to ANSSI; the text below is upstream's, for upstream lidi.
+
 # Security Policy
 
 ## Reporting a Vulnerability

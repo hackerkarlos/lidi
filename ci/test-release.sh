@@ -2,10 +2,11 @@
 # Test the release files that ci/build-release.sh makes for this machine's architecture.
 #
 #   ci/test-release.sh          build them into a temporary directory, then test them
-#   ci/test-release.sh <dir>    test what is in <dir>
+#   ci/test-release.sh <dir>    test what is in <dir>, which is not changed
 #
 # Checked: SHA256SUMS, the content of the archive, the SBOM, and that every binary starts on a
-# plain Debian 12 with only the OpenSSL package that the Ansible roles install.
+# plain Debian 12 with only the OpenSSL package that the Ansible roles install. A <dir> without
+# SHA256SUMS (a release build before publishing) is tested without that check.
 #
 # Needs Docker and jq. LIDI_PLATFORM (linux/amd64 or linux/arm64) is given to both scripts.
 set -euo pipefail
@@ -28,9 +29,11 @@ fail() {
     exit 1
 }
 
+built=
 if [ $# -gt 0 ]; then
     dist=$(cd "$1" && pwd -P)
 else
+    built=yes
     dist=$tmp/dist
     # shellcheck disable=SC2016  # the last one must arrive unexpanded
     for bad in '' 'v1/../x' 'v1 x' '-v1' 'v1$(id)'; do
@@ -41,6 +44,7 @@ else
     done
     echo "ok: unusable versions are rejected"
     "$REPO/ci/build-release.sh" "$VERSION" "$dist"
+    "$REPO/ci/build-release.sh" checksums "$dist"
 fi
 
 case ${LIDI_PLATFORM:-$(uname -m)} in
@@ -53,18 +57,33 @@ archives=("$dist"/lidi-*-"$triple".tar.gz)
 name=$(basename "${archives[0]}" .tar.gz)
 sbom=$dist/$name.cdx.json
 
-"$REPO/ci/build-release.sh" checksums "$dist"
-(cd "$dist" && sha256sum --check --strict SHA256SUMS) || fail "SHA256SUMS does not verify"
-listed=$(awk '{print $2}' "$dist/SHA256SUMS" | sort)
-present=$(find "$dist" -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort)
-[ "$listed" = "$present" ] || fail "SHA256SUMS does not list exactly the files: $listed"
-# a changed file must be noticed
-cp -r "$dist" "$tmp/changed"
-echo x >>"$tmp/changed/$name.tar.gz"
-if (cd "$tmp/changed" && sha256sum --check --status SHA256SUMS); then
-    fail "a changed archive passes SHA256SUMS"
+if [ -f "$dist/SHA256SUMS" ]; then
+    (cd "$dist" && sha256sum --check --strict SHA256SUMS) || fail "SHA256SUMS does not verify"
+    listed=$(awk '{print $2}' "$dist/SHA256SUMS" | sort)
+    present=$(find "$dist" -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort)
+    [ "$listed" = "$present" ] || fail "SHA256SUMS does not list exactly the files: $listed"
+    echo "ok: SHA256SUMS lists every file and verifies"
+else
+    echo "not checked: there is no SHA256SUMS in $dist"
 fi
-echo "ok: SHA256SUMS lists every file and verifies"
+
+# A changed archive or manifest in a given directory must be noticed: this script, on a copy.
+if [ -n "$built" ]; then
+    for change in archive manifest; do
+        rm -rf "$tmp/changed"
+        cp -r "$dist" "$tmp/changed"
+        case $change in
+            archive) echo x >>"$tmp/changed/$name.tar.gz" ;;
+            manifest) sed -i 1d "$tmp/changed/SHA256SUMS" ;;
+        esac
+        if "$REPO/ci/test-release.sh" "$tmp/changed" >"$tmp/changed.log" 2>&1; then
+            fail "a changed $change passes"
+        fi
+        grep -q '^FAIL: SHA256SUMS ' "$tmp/changed.log" ||
+            { cat "$tmp/changed.log"; fail "a changed $change failed for another reason"; }
+    done
+    echo "ok: a changed archive or manifest is noticed"
+fi
 
 # shellcheck disable=SC2086  # one name per word
 wanted=$(printf "$name/%s\n" $BINARIES $DOCS | sort)

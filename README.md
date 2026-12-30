@@ -32,9 +32,10 @@ $ sha256sum --check --ignore-missing SHA256SUMS
 $ gh attestation verify <file> --repo <owner>/<repository of this fork>
 ```
 
-**Report problems, security problems included, in the issues of this fork's
-repository, not to ANSSI.** [`SECURITY.md`](SECURITY.md) is upstream's policy,
-for upstream lidi.
+**Report ordinary problems in the issues of this fork's repository. Report
+security problems with "Report a vulnerability" on the Security tab of this
+fork's repository: not in a public issue, and not to ANSSI.** Below its first
+line, [`SECURITY.md`](SECURITY.md) is upstream's policy, for upstream lidi.
 
 [![badge_repo](https://img.shields.io/badge/ANSSI--FR-lidi-white)](https://github.com/ANSSI-FR/lidi)
 [![badge_catégorie_interne](https://img.shields.io/badge/catégorie-interne-%23d08fce)](https://github.com/ANSSI-FR#types-de-projets)
