@@ -30,4 +30,7 @@
     owner: root
     group: root
     mode: "0755"
-  notify: "Restart lidi-{{ lidi_side }}"
+    # checked here again, on what was transferred, before it takes its place
+    validate: >-
+      /bin/sh -c 'echo "{{ lookup('ansible.builtin.vars', 'lidi_binary_' ~ lidi_side ~ '_sha256') | lower }}  $1"
+      | sha256sum --check --status' sh %s

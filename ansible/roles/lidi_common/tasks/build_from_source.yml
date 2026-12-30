@@ -17,34 +17,58 @@
     state: present
   when: ansible_os_family == "RedHat"
 
+- name: Create the build group
+  ansible.builtin.group:
+    name: "{{ lidi_build_group }}"
+    system: true
+    state: present
+
+- name: Create the build user
+  ansible.builtin.user:
+    name: "{{ lidi_build_user }}"
+    group: "{{ lidi_build_group }}"
+    home: "{{ lidi_build_home }}"
+    shell: /usr/sbin/nologin
+    system: true
+    create_home: true
+    state: present
+
+- name: Ensure the build home is owned correctly
+  ansible.builtin.file:
+    path: "{{ lidi_build_home }}"
+    owner: "{{ lidi_build_user }}"
+    group: "{{ lidi_build_group }}"
+    mode: "0750"
+    state: directory
+
 - name: Check whether rustup is already installed
   ansible.builtin.stat:
-    path: "{{ lidi_home }}/.cargo/bin/cargo"
+    path: "{{ lidi_build_home }}/.cargo/bin/cargo"
   register: lidi_cargo_stat
 
 - name: Install rustup ({{ lidi_rust_channel }})
   become: true
-  become_user: "{{ lidi_user }}"
+  become_user: "{{ lidi_build_user }}"
   ansible.builtin.shell: |
     set -euo pipefail
     curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
       | sh -s -- -y --no-modify-path --default-toolchain {{ lidi_rust_channel }} --profile minimal
   args:
     executable: /bin/bash
-    creates: "{{ lidi_home }}/.cargo/bin/cargo"
+    creates: "{{ lidi_build_home }}/.cargo/bin/cargo"
   when: not lidi_cargo_stat.stat.exists
 
 - name: Update rust toolchain to {{ lidi_rust_channel }}
   become: true
-  become_user: "{{ lidi_user }}"
+  become_user: "{{ lidi_build_user }}"
   ansible.builtin.command:
-    cmd: "{{ lidi_home }}/.cargo/bin/rustup update {{ lidi_rust_channel }}"
+    cmd: "{{ lidi_build_home }}/.cargo/bin/rustup update {{ lidi_rust_channel }}"
   register: lidi_rustup_update
   changed_when: "'unchanged' not in lidi_rustup_update.stdout"
 
 - name: Clone or update lidi source
   become: true
-  become_user: "{{ lidi_user }}"
+  become_user: "{{ lidi_build_user }}"
   ansible.builtin.git:
     repo: "{{ lidi_source_repo }}"
     dest: "{{ lidi_source_dir }}"
@@ -53,9 +77,9 @@
 
 - name: Remove the build output (lidi_force_rebuild)
   become: true
-  become_user: "{{ lidi_user }}"
+  become_user: "{{ lidi_build_user }}"
   ansible.builtin.command:
-    cmd: "{{ lidi_home }}/.cargo/bin/cargo +{{ lidi_rust_channel }} clean"
+    cmd: "{{ lidi_build_home }}/.cargo/bin/cargo +{{ lidi_rust_channel }} clean"
     chdir: "{{ lidi_source_dir }}"
   changed_when: true
   when: lidi_force_rebuild | bool
@@ -63,14 +87,14 @@
 # Always run: after a failed build, the next run must not keep the old binary.
 - name: Build release binaries with cargo
   become: true
-  become_user: "{{ lidi_user }}"
+  become_user: "{{ lidi_build_user }}"
   ansible.builtin.command:
     cmd: >-
-      {{ lidi_home }}/.cargo/bin/cargo +{{ lidi_rust_channel }} build --release --locked
+      {{ lidi_build_home }}/.cargo/bin/cargo +{{ lidi_rust_channel }} build --release --locked
       -p lidi-send -p lidi-receive
     chdir: "{{ lidi_source_dir }}"
   environment:
-    PATH: "{{ lidi_home }}/.cargo/bin:{{ ansible_env.PATH }}"
+    PATH: "{{ lidi_build_home }}/.cargo/bin:{{ ansible_env.PATH }}"
   register: lidi_cargo_build
   changed_when: "'Compiling' in lidi_cargo_build.stderr"
 
@@ -82,4 +106,3 @@
     owner: root
     group: root
     mode: "0755"
-  notify: "Restart lidi-{{ lidi_side }}"

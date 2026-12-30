@@ -13,15 +13,6 @@ lidi_receive_hash: false
 lidi_receive_flush: false
 
 # --- Kernel tuning ---------------------------------------------------------
-# lidi-receive asks for a socket buffer of 127 blocks of packets:
-#   127 * packets_per_block * lidi_mtu
-# computed below the way lidi-protocol counts the packets (30670500 with the
-# default mtu, block and repair).
-
+# net.core.rmem_max is computed from lidi_mtu, lidi_block_bytes and
+# lidi_repair_pct. Set false where the host manages it itself.
 lidi_receive_apply_sysctl: true
-lidi_receive_udp_buffer_bytes: >-
-  {%- set symbol = (lidi_mtu | int - 34) // 8 * 8 -%}
-  {%- set least = lidi_block_bytes | int // symbol + 2 -%}
-  {%- set rate = (lidi_repair_pct | int) / 100.0 -%}
-  {%- set extra = ((least * rate) / (1.0 - rate)) | round(0, 'ceil') | int -%}
-  {{ 127 * (least + extra) * lidi_mtu | int }}

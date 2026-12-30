@@ -14,7 +14,12 @@ air-gapped receiver).
 
 For each host:
 
-- A non-login `lidi` system user and `/var/lib/lidi/` home directory.
+- A non-login `lidi` system user, which runs the service, and its home
+  `/var/lib/lidi/`.
+- Source mode: a second non-login user, `lidi-build`, with its own home
+  `/var/lib/lidi-build/`, where rustup, the clone and the build live. The
+  service user cannot write there, so a compromised service cannot plant what
+  root installs next.
 - `/usr/local/bin/lidi-send` or `/usr/local/bin/lidi-receive`.
 - `/etc/lidi/lidi-send.toml` or `/etc/lidi/lidi-receive.toml` (`root:lidi`,
   `0640`).
@@ -24,6 +29,8 @@ For each host:
   address yet keeps retrying until it can bind.
 - On the receiver: `/etc/sysctl.d/60-lidi.conf`, which sets
   `net.core.rmem_max` (see "Kernel buffer").
+- `/etc/lidi/*.applied`: what each unit was last restarted on. A run that
+  fails before the restart is made good by the next one.
 - Source mode: the build packages and a rustup toolchain. Binary mode: the
   OpenSSL 3 package.
 
@@ -130,13 +137,15 @@ runs yourself.
 | `lidi_install_method`      | `source` | `source` or `binary` |
 | `lidi_source_repo`         | `https://github.com/hackerkarlos/lidi.git` | git URL |
 | `lidi_source_version`      | none, required in source mode | full 40-hex commit; branches, tags and short SHAs are rejected |
-| `lidi_source_dir`          | `<lidi_home>/src/lidi` | checkout on the target |
+| `lidi_build_user` / `lidi_build_group` | `lidi-build` | source mode: who builds; not `lidi_user` or root |
+| `lidi_build_home`          | `/var/lib/lidi-build` | source mode: outside `lidi_home` |
+| `lidi_source_dir`          | `<lidi_build_home>/src/lidi` | checkout on the target, inside `lidi_build_home` |
 | `lidi_force_rebuild`       | `false` | `cargo clean` before building |
 | `lidi_rust_channel`        | `1.97`  | toolchain; lidi 3.1 needs 1.96+ |
 | `lidi_build_packages_debian` / `_redhat` | see `roles/lidi_common/defaults` | source mode |
 | `lidi_runtime_packages_debian` / `_redhat` | `openssl` | binary mode |
 | `lidi_binary_send_path`, `lidi_binary_receive_path` | `""` | binary mode: absolute path on the control node |
-| `lidi_binary_send_sha256`, `lidi_binary_receive_sha256` | `""` | binary mode: required, checked before anything is installed |
+| `lidi_binary_send_sha256`, `lidi_binary_receive_sha256` | `""` | binary mode: required; checked before anything is changed, and again on the target before the binary takes its place |
 | `lidi_max_clients`         | `2`     | simultaneous transfers |
 | `lidi_heartbeat_secs`      | `5`     | heartbeat period, `0` disables |
 | `lidi_log_level`           | `Info`  | `Off`, `Error`, `Warn`, `Info`, `Debug`, `Trace` |
@@ -147,7 +156,7 @@ runs yourself.
 | Variable               | Required   | Notes |
 |------------------------|------------|-------|
 | `lidi_send_from_tcp`   | one or both | `<ip>:<port>` to accept producers on |
-| `lidi_send_from_unix`  | one or both | path of a Unix socket, in an existing directory writable by `lidi`, outside `/tmp` |
+| `lidi_send_from_unix`  | one or both | path of a Unix socket, see "Unix sockets" |
 | `lidi_send_to`         | yes        | `<ip>:<port>` of the receiver |
 | `lidi_send_to_bind`    | no         | source `<ip>:<port>` of the UDP packets |
 | `lidi_send_hash`       | no (`false`) | hash each transfer; set `lidi_receive_hash` too |
@@ -164,14 +173,23 @@ With both sources set, both lead to the receiver's one destination.
 |----------------------------------|------------|-------|
 | `lidi_receive_from`              | yes        | `<ip>:<port>` to listen on for the UDP packets |
 | `lidi_receive_to_tcp`            | one of two | consumer; `lidi-receive` connects to it |
-| `lidi_receive_to_unix`           | one of two | consumer's Unix socket |
+| `lidi_receive_to_unix`           | one of two | consumer's Unix socket, see "Unix sockets" |
 | `lidi_receive_abort_timeout`     | no (`60`)  | seconds, above 0; see below |
 | `lidi_receive_client_queue_size` | no (`1024`) | blocks, above 0; see below |
 | `lidi_receive_reset_timeout`     | no (lidi: 2) | seconds without packets before the decoder state is reset |
 | `lidi_receive_hash`              | no (`false`) | verify the sender's hash |
 | `lidi_receive_flush`             | no (`false`) | pass data on without waiting |
-| `lidi_receive_apply_sysctl`      | no (`true`) | manage `net.core.rmem_max` |
-| `lidi_receive_udp_buffer_bytes`  | no (computed) | value for `net.core.rmem_max`, see "Kernel buffer" |
+| `lidi_receive_apply_sysctl`      | no (`true`) | manage `net.core.rmem_max`, see "Kernel buffer" |
+
+Ports are 1 to 65535 (`lidi_send_to_bind` also takes 0, any port).
+
+**Unix sockets.** The unit may write to the socket's directory, so give it one
+of its own, such as `/run/lidi/`: `/`, `lidi_home` and system directories are
+rejected, and `/tmp` is private to the service. The playbook does not create the
+directory. It must exist at every boot, for example with
+`/etc/tmpfiles.d/lidi.conf`:
+
+    d /run/lidi 0750 lidi lidi -
 
 **Abort timeout.** A transfer is aborted when no data arrives for it, or its
 consumer reads nothing, for this long. It must be longer than the longest
@@ -197,6 +215,7 @@ The play stops if one of these is still set, whatever its value:
 | `lidi_log_file` | journald |
 | `lidi_send_encode_threads`, `lidi_receive_decode_threads` | nothing to set |
 | `lidi_send_cpu_affinity`, `lidi_receive_cpu_affinity` | a systemd drop-in with `CPUAffinity=` |
+| `lidi_receive_udp_buffer_bytes` | computed from `lidi_mtu`, `lidi_block_bytes` and `lidi_repair_pct`; `lidi_receive_apply_sysctl: false` to manage the kernel value yourself |
 | `lidi_receive_min_repair` | `lidi_repair_pct` |
 | `lidi_send_heartbeat`, `lidi_receive_heartbeat` | `lidi_heartbeat_secs` |
 
@@ -259,8 +278,7 @@ nothing gets through.
 2. In the inventory, delete the removed variables, set `lidi_source_version`
    (or the binary paths and SHA-256s), and check `lidi_repair_pct` and
    `lidi_block_bytes` if you had set them. Delete a `lidi_source_repo` that
-   points at upstream, and a `lidi_receive_udp_buffer_bytes` set for 2.1.1: it
-   would replace the computed value.
+   points at upstream.
 3. Run the playbook on both sides. The units keep their names and are
    restarted on the new binaries; the old command-line settings are gone.
 4. Send a test file and compare its SHA-256 on both sides.
@@ -269,6 +287,9 @@ Afterwards:
 
 - `/usr/local/bin/diode-send` and `diode-receive` are left in place. Remove
   them once you no longer want to roll back.
+- After an earlier source install, `/var/lib/lidi/src`, `.cargo` and `.rustup`
+  are no longer used (the build now runs as `lidi-build`). They are left in
+  place and can be removed, at the latest when you no longer want to roll back.
 - On HIGH, the `net.ipv4.udp_mem` and `udp_rmem_min` values that 2.1.1 set stay
   in the running kernel until a reboot.
 - File transfer tools are separate: replace `diode-send-file` /

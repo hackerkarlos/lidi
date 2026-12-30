@@ -1,0 +1,13 @@
+---
+# Computed, not meant to be overridden.
+# lidi-receive asks for a socket buffer of 127 blocks of packets:
+#   127 * packets_per_block * lidi_mtu
+# computed below the way lidi-protocol counts the packets (30670500 with the
+# default mtu, block and repair).
+
+lidi_receive_rmem_bytes: >-
+  {%- set symbol = (lidi_mtu | int - 34) // 8 * 8 -%}
+  {%- set least = lidi_block_bytes | int // symbol + 2 -%}
+  {%- set rate = (lidi_repair_pct | int) / 100.0 -%}
+  {%- set extra = ((least * rate) / (1.0 - rate)) | round(0, 'ceil') | int -%}
+  {{ 127 * (least + extra) * lidi_mtu | int }}

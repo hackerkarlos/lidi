@@ -15,18 +15,28 @@
 - name: Check the sender addresses
   tags: [validate]
   ansible.builtin.assert:
-    that: >-
-      lookup('ansible.builtin.vars', item.name) | length == 0
-      or lookup('ansible.builtin.vars', item.name) is match(item.pattern)
+    that:
+      - >-
+        lookup('ansible.builtin.vars', item.name) | length == 0
+        or lookup('ansible.builtin.vars', item.name) is match(item.pattern)
+      - >-
+        item.lowest is not defined
+        or lookup('ansible.builtin.vars', item.name) | length == 0
+        or (lookup('ansible.builtin.vars', item.name).split(':') | last | int >= item.lowest
+        and lookup('ansible.builtin.vars', item.name).split(':') | last | int <= 65535)
     fail_msg: >-
       {{ item.name }} must be {{ item.form }} (got
-      "{{ lookup('ansible.builtin.vars', item.name) }}"). lidi 3 is IPv4 only.
+      "{{ lookup('ansible.builtin.vars', item.name) }}"){%
+      if item.lowest is defined %}, port from {{ item.lowest }} to 65535{% endif %}.
+      lidi 3 is IPv4 only.
     quiet: true
+  vars:
+    lidi_send_octet: '(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
   loop:
-    - {name: lidi_send_to, form: "<IPv4 address or host name>:<port>", pattern: '^[A-Za-z0-9_.-]+:[0-9]{1,5}\Z'}
-    - {name: lidi_send_from_tcp, form: "<IPv4 address or host name>:<port>", pattern: '^[A-Za-z0-9_.-]+:[0-9]{1,5}\Z'}
-    - {name: lidi_send_to_bind, form: "<IPv4 address>:<port>", pattern: '^([0-9]{1,3}[.]){3}[0-9]{1,3}:[0-9]{1,5}\Z'}
-    - {name: lidi_http_addr, form: "<IPv4 address>:<port>", pattern: '^([0-9]{1,3}[.]){3}[0-9]{1,3}:[0-9]{1,5}\Z'}
+    - {name: lidi_send_to, lowest: 1, form: "<IPv4 address or host name>:<port>", pattern: '^[A-Za-z0-9_.-]+:[0-9]{1,5}\Z'}
+    - {name: lidi_send_from_tcp, lowest: 1, form: "<IPv4 address or host name>:<port>", pattern: '^[A-Za-z0-9_.-]+:[0-9]{1,5}\Z'}
+    - {name: lidi_send_to_bind, lowest: 0, form: "<IPv4 address>:<port>", pattern: "^({{ lidi_send_octet }}[.]){3}{{ lidi_send_octet }}:[0-9]{1,5}\\Z"}
+    - {name: lidi_http_addr, lowest: 1, form: "<IPv4 address>:<port>", pattern: "^({{ lidi_send_octet }}[.]){3}{{ lidi_send_octet }}:[0-9]{1,5}\\Z"}
     - {name: lidi_send_from_unix, form: "an absolute path", pattern: '^/'}
   loop_control:
     label: "{{ item.name }}"

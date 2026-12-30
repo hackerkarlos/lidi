@@ -50,4 +50,3 @@
     owner: root
     group: "{{ lidi_group }}"
     mode: "0640"
-  notify: "Restart lidi-{{ lidi_side }}"

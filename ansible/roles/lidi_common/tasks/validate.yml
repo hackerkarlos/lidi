@@ -19,6 +19,10 @@
       instead: lidi 3 sizes its threads from lidi_max_clients and the UDP ports
     - pattern: '^lidi_\w*_cpu_affinity$'
       instead: use a systemd drop-in with CPUAffinity= if you need it
+    - pattern: '^lidi_receive_udp_buffer_bytes$'
+      instead: >-
+        the buffer is computed from lidi_mtu, lidi_block_bytes and lidi_repair_pct;
+        a host that manages net.core.rmem_max itself sets lidi_receive_apply_sysctl: false
     - pattern: '^lidi_receive_min_repair$'
       instead: use lidi_repair_pct, the same on both sides
     - pattern: '^lidi_send_heartbeat$'
@@ -124,6 +128,72 @@
       loop_control:
         label: "{{ item.item }}"
 
+# Root installs what is built: the service user must not be able to write there.
+- name: Check where the source is built
+  tags: [validate]
+  when: lidi_install_method == "source"
+  block:
+    - name: Check the build user
+      ansible.builtin.assert:
+        that: lidi_build_user != lidi_user and lidi_build_user != 'root'
+        fail_msg: lidi_build_user must not be lidi_user or root.
+        quiet: true
+
+    - name: Check the build home
+      ansible.builtin.assert:
+        that:
+          - lidi_build_home is match('^/')
+          - "'..' not in lidi_build_home.split('/')"
+          - >-
+            not ((lidi_build_home | regex_replace('/+', '/') | regex_replace('/$', '') ~ '/')
+            is match((lidi_home | regex_replace('/+', '/') | regex_replace('/$', '') ~ '/') | regex_escape))
+        fail_msg: >-
+          lidi_build_home must be outside lidi_home (got "{{ lidi_build_home }}").
+        quiet: true
+
+    - name: Check the source directory
+      ansible.builtin.assert:
+        that:
+          - "'..' not in lidi_source_dir.split('/')"
+          - lidi_source_dir is match((lidi_build_home ~ '/') | regex_escape)
+        fail_msg: >-
+          lidi_source_dir must be inside lidi_build_home (got "{{ lidi_source_dir }}").
+        quiet: true
+
+# The unit of a service with a Unix socket may write to the socket's directory.
+- name: Check the directory of the Unix sockets
+  tags: [validate]
+  ansible.builtin.assert:
+    that: >-
+      lidi_common_socket | length == 0
+      or (lidi_common_dir not in lidi_common_shared_dirs
+      and lidi_common_dir is not match('^/(etc|usr|boot|dev|proc|sys)(/|$)')
+      and '..' not in lidi_common_socket.split('/'))
+    fail_msg: >-
+      {{ item }} must be in a directory of its own, such as /run/lidi/, not
+      directly in /, lidi_home or a system directory (got "{{ lidi_common_socket }}").
+    quiet: true
+  vars:
+    lidi_common_socket: "{{ lookup('ansible.builtin.vars', item, default='') }}"
+    lidi_common_dir: "{{ lidi_common_socket | regex_replace('/+', '/') | dirname }}"
+    lidi_common_shared_dirs:
+      - /
+      - "{{ lidi_home | regex_replace('/+', '/') | regex_replace('/$', '') }}"
+      - /bin
+      - /home
+      - /lib
+      - /opt
+      - /root
+      - /run
+      - /sbin
+      - /srv
+      - /tmp
+      - /var
+      - /var/lib
+      - /var/run
+      - /var/tmp
+  loop: [lidi_send_from_unix, lidi_receive_to_unix]
+
 # Both sides must use the same MTU, block size, repair percentage and UDP port.
 # This can be checked only where the inventory holds both of them.
 - name: Compare the two sides
@@ -142,11 +212,11 @@
     lidi_common_link_send: >-
       mtu={{ hostvars[item.0].lidi_mtu }} block={{ hostvars[item.0].lidi_block_bytes }}
       repair={{ hostvars[item.0].lidi_repair_pct }}
-      port={{ (hostvars[item.0].lidi_send_to | default('') | string).split(':') | last }}
+      port={{ (hostvars[item.0].lidi_send_to | default('') | string).split(':') | last | int }}
     lidi_common_link_receive: >-
       mtu={{ hostvars[item.1].lidi_mtu }} block={{ hostvars[item.1].lidi_block_bytes }}
       repair={{ hostvars[item.1].lidi_repair_pct }}
-      port={{ (hostvars[item.1].lidi_receive_from | default('') | string).split(':') | last }}
+      port={{ (hostvars[item.1].lidi_receive_from | default('') | string).split(':') | last | int }}
   loop: "{{ groups['lidi_send'] | default([]) | product(groups['lidi_receive'] | default([])) | list }}"
 
 - name: Show the values the other side must have
@@ -156,7 +226,7 @@
       The other side is not in this inventory. Check that it has the same
       mtu={{ lidi_mtu }} block={{ lidi_block_bytes }} repair={{ lidi_repair_pct }}
       port={{ ((lidi_send_to if 'lidi_send' in group_names else lidi_receive_from)
-      | default('') | string).split(':') | last }}
+      | default('') | string).split(':') | last | int }}
   when: >-
     groups['lidi_send'] | default([]) | length == 0
     or groups['lidi_receive'] | default([]) | length == 0

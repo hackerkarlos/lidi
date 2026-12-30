@@ -43,7 +43,6 @@
     group: root
     mode: "0644"
   when: lidi_send_static_arp | bool
-  notify: Reload and restart lidi-static-neigh
 
 - name: Install neighbour refresh service and timer
   ansible.builtin.template:
@@ -56,7 +55,6 @@
     - lidi-static-neigh-refresh.service
     - lidi-static-neigh-refresh.timer
   when: lidi_send_static_arp | bool
-  notify: Reload and restart lidi-static-neigh-refresh timer
 
 - name: Stop and disable neighbour units (static ARP turned off)
   ansible.builtin.systemd:
@@ -74,7 +72,12 @@
     state: absent
   loop: "{{ lidi_send_neigh_units }}"
   when: not (lidi_send_static_arp | bool)
-  notify: Restart lidi-send
+
+- name: Forget the neighbour units (static ARP turned off)
+  ansible.builtin.file:
+    path: "{{ lidi_config_dir }}/lidi-send-neigh.applied"
+    state: absent
+  when: not (lidi_send_static_arp | bool)
 
 - name: Install lidi-send systemd unit
   ansible.builtin.template:
@@ -83,12 +86,34 @@
     owner: root
     group: root
     mode: "0644"
-  notify: Restart lidi-send
 
-# Both unit files are on disk now; run the restarts (neigh first) before
-# enabling anything.
-- name: Apply pending restarts
-  ansible.builtin.meta: flush_handlers
+# All unit files are on disk now. The neighbour unit comes first: the new entry
+# must be in place before lidi-send's ExecStartPre checks for it.
+- name: Apply the neighbour units
+  ansible.builtin.import_role:
+    name: lidi_common
+    tasks_from: apply
+  vars:
+    lidi_apply_name: lidi-send-neigh
+    lidi_apply_files: >-
+      {{ lidi_send_neigh_units | map('regex_replace', '^', '/etc/systemd/system/') | list }}
+    lidi_apply_units:
+      - lidi-static-neigh.service
+      - lidi-static-neigh-refresh.timer
+  when: lidi_send_static_arp | bool
+
+- name: Apply lidi-send
+  ansible.builtin.import_role:
+    name: lidi_common
+    tasks_from: apply
+  vars:
+    lidi_apply_name: lidi-send
+    lidi_apply_files:
+      - "{{ lidi_install_prefix }}/lidi-send"
+      - "{{ lidi_config_dir }}/lidi-send.toml"
+      - /etc/systemd/system/lidi-send.service
+    lidi_apply_units:
+      - lidi-send.service
 
 - name: Enable neighbour unit and refresh timer
   ansible.builtin.systemd:
