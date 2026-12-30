@@ -1,5 +1,14 @@
 # Contributing to This Project
 
+## In this fork
+
+This is a fork of [ANSSI's lidi](https://github.com/ANSSI-FR/lidi). Issues and
+pull requests about it go to this fork's repository, not to ANSSI. The text below
+is upstream's and applies to contributions to upstream lidi.
+
+Before a pull request, on Linux: `just clippy`, `cargo test --workspace` and
+`just test-docker`; after a change in `ansible/`, `ansible/tests/run.sh`.
+
 Thank you for your interest in this project. Please read this document
 carefully before considering any contributions.
 

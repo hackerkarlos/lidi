@@ -1,0 +1,33 @@
+name: Ansible
+
+on:
+  push:
+    branches: [master, dev]
+    paths: ['ansible/**', '.github/workflows/ansible.yml']
+  pull_request:
+    branches: [master]
+    paths: ['ansible/**', '.github/workflows/ansible.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  playbook:
+    name: Run the playbook against Debian 12
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      # The saved 2.1.1 binaries exist only on the build host: the rollback is not tested
+      # here, and the last line of the output says so.
+      - name: Run ansible/tests/run.sh
+        run: ansible/tests/run.sh
+        env:
+          LIDI_SKIP_ROLLBACK: '1'

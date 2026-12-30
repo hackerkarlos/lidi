@@ -7,6 +7,9 @@ on:
     branches: [master]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -20,7 +23,9 @@ jobs:
     name: Check release build
     runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-rust
 
       - name: Check release build
@@ -32,7 +37,9 @@ jobs:
     if: github.event_name != 'pull_request'
     needs: check-release
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-rust
 
       - name: Build release
@@ -58,7 +65,7 @@ jobs:
           cp target/release/lidi-udp-send artifacts/release/
 
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: linux
           path: artifacts
@@ -70,21 +77,24 @@ jobs:
     if: github.event_name != 'pull_request'
     needs: [build-linux]
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           merge-multiple: true
           path: artifacts
 
       - name: Gathering artifacts
         run: |
-          mkdir -p release/lidi-${{ env.SUFFIX }}
-          mv artifacts/release/* release/lidi-${{ env.SUFFIX }}/
-          cp -r CONTRIBUTING.md LICENSE README.md SECURITY.md release/lidi-${{ env.SUFFIX }}/
+          # through the environment: a ref name must not become part of the script
+          mkdir -p "release/lidi-$SUFFIX"
+          mv artifacts/release/* "release/lidi-$SUFFIX/"
+          cp -r CONTRIBUTING.md LICENSE README.md SECURITY.md "release/lidi-$SUFFIX/"
 
       - name: Upload release artifacts
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: lidi-${{ env.SUFFIX }}
           path: release

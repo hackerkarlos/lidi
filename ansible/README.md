@@ -447,7 +447,8 @@ echo "hello-$(date -u +%FT%TZ)" | nc -N <sender_host> 5000
 
 `ansible/tests/run.sh` runs the playbook against pairs of Debian 12 systemd
 containers: install, transfers, restarts, rejected settings, and the rollback
-to 2.1.1 and back. It needs Docker on Linux; see the top of the script.
+to 2.1.1 and back. It needs Docker on Linux and `flock` on the host; see the top
+of the script.
 
 ## Layout
 

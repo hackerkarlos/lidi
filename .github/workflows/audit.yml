@@ -1,0 +1,30 @@
+name: Audit
+
+on:
+  pull_request:
+  schedule:
+    # Mondays; scheduled runs use the default branch
+    - cron: '17 5 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  cargo-deny:
+    name: Check advisories and licences
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install cargo deny
+        run: ci/install-tool.sh cargo-deny "$HOME/.cargo/bin"
+
+      - name: Check advisories and licences
+        run: cargo deny check advisories licenses

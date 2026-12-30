@@ -8,7 +8,7 @@
 #
 # The host's copy has no .git: see LIDI_STABLE_TAR below.
 #
-# Needs Docker on Linux (privileged containers). Environment:
+# Needs Docker on Linux (privileged containers) and flock(1). Environment:
 #   LIDI_ROLLBACK_BIN   directory with the saved 2.1.1 diode-send and diode-receive
 #                       (default ~/lidi-rollback-2.1.1/src/target/release), mounted
 #                       read-only.

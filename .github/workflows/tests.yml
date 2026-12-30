@@ -7,6 +7,9 @@ on:
     branches: [master]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -19,38 +22,89 @@ jobs:
     name: Run build check for all features
     runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
       - uses: ./.github/actions/setup-rust
 
       - name: Install cargo hack
-        run: |
-          curl -L --proto '=https' --tlsv1.2 -sSf https://raw.githubusercontent.com/cargo-bins/cargo-binstall/main/install-from-binstall-release.sh | bash
-          cargo binstall -y cargo-hack
+        run: ci/install-tool.sh cargo-hack "$HOME/.cargo/bin"
 
       - name: Build all features
         run: just cargo-hack
+
+  unit-tests:
+    name: Run unit tests
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/setup-rust
+        with:
+          extra-packages: libssl-dev pkg-config
+
+      - name: Run unit tests
+        run: cargo test --workspace --locked
+
+  msrv:
+    name: Build and test with the minimum Rust version
+    runs-on: ubuntu-26.04
+    env:
+      # `rust-version` in Cargo.toml
+      RUSTUP_TOOLCHAIN: '1.96'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install the toolchain
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+
+      - uses: ./.github/actions/setup-rust
+        with:
+          extra-packages: libssl-dev pkg-config
+
+      - name: Build
+        run: cargo build --workspace --all-targets --all-features --locked
+
+      - name: Run unit tests
+        run: cargo test --workspace --locked
 
   tests:
     name: Run tests
     runs-on: ubuntu-26.04
     steps:
-      - uses: actions/checkout@v6
-      - uses: ./.github/actions/setup-rust
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
-          extra-packages: python3-pip python3-virtualenv valgrind
+          persist-credentials: false
 
-      - name: Get admin permissions for tc
-        run: sudo setcap cap_net_admin+ep /usr/sbin/tc
-
-      - name: Create virtualenv
-        run: virtualenv venv
-
-      - name: Install python packages
-        run: |
-          source venv/bin/activate
-          pip install behave psutil
-
+      # every feature file in a container of its own, at most 4 at a time
       - name: Run tests
+        run: ci/test-docker.sh
+
+      - name: Keep the logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-logs
+          path: target/test-docker
+
+  monitoring:
+    name: Check the Prometheus examples
+    runs-on: ubuntu-26.04
+    env:
+      PROMETHEUS: prom/prometheus:v3.5.0@sha256:63805ebb8d2b3920190daf1cb14a60871b16fd38bed42b857a3182bc621f4996
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Run promtool
         run: |
-          source venv/bin/activate
-          just test
+          promtool() {
+            docker run --rm --network none --entrypoint promtool \
+              --volume "$PWD/examples:/examples:ro" --workdir /examples "$PROMETHEUS" "$@"
+          }
+          promtool check config grafana/prometheus.yml
+          promtool check rules prometheus/lidi-alerts.yml
+          promtool test rules prometheus/lidi-alerts.test.yml

@@ -14,12 +14,10 @@ runs:
   steps:
     - name: Install system dependencies
       shell: bash
+      env:
+        EXTRA_PACKAGES: ${{ inputs.extra-packages }}
       run: |
-        packages="just"
-        if [ -n "${{ inputs.extra-packages }}" ]; then
-          packages="$packages ${{ inputs.extra-packages }}"
-        fi
-        sudo apt-get update && sudo apt-get install -y $packages
+        sudo apt-get update && sudo apt-get install -y just $EXTRA_PACKAGES
 
     - name: Update rust
       shell: bash
@@ -28,8 +26,10 @@ runs:
     - name: Add Rust target
       if: inputs.target != ''
       shell: bash
-      run: rustup target add ${{ inputs.target }}
+      env:
+        TARGET: ${{ inputs.target }}
+      run: rustup target add "$TARGET"
 
-    - uses: Swatinem/rust-cache@v2
+    - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       with:
         key: ${{ inputs.target }}
