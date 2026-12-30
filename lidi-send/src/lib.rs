@@ -32,7 +32,7 @@ use std::time;
 use std::{
     fmt,
     io::{self, Read},
-    net, thread,
+    net, sync, thread,
 };
 
 mod client;
@@ -183,6 +183,7 @@ impl From<&config::SendConfig> for Config {
 pub struct Sender<C> {
     config: Config,
     session_id: protocol::SessionId,
+    client_ids: sync::Mutex<server::ClientIds>,
     raptorq: protocol::RaptorQ,
     block_recycler: crossbeam_deque::Injector<protocol::Block>,
     to_server:
@@ -238,6 +239,7 @@ where
         Ok(Self {
             config,
             session_id,
+            client_ids: sync::Mutex::default(),
             raptorq,
             block_recycler,
             to_server,
