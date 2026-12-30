@@ -1,6 +1,6 @@
-use std::{io, mem, net};
+use std::{io, mem, net, time};
 #[cfg(unix)]
-use std::{pin, ptr};
+use std::{os::unix::net::UnixStream, path, pin, ptr};
 
 #[cfg(not(target_os = "freebsd"))]
 type TypeConstMmsgBatchSize = u32;
@@ -305,4 +305,189 @@ pub fn discard_received(mut socket: &net::TcpStream) -> Result<(), io::Error> {
         }
     }
     Ok(())
+}
+
+fn not_accepted(limit: time::Duration) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::TimedOut,
+        format!(
+            "the consumer did not accept the connection for {} seconds",
+            limit.as_secs()
+        ),
+    )
+}
+
+/// Connects to `address`, waiting for at most `limit`, if there is one.
+///
+/// # Errors
+///
+/// Will return `Err` if the connection fails or takes longer than `limit`, or if `limit` is
+/// zero.
+pub fn connect_tcp(
+    address: &net::SocketAddr,
+    limit: Option<time::Duration>,
+) -> Result<net::TcpStream, io::Error> {
+    let Some(limit) = limit else {
+        return net::TcpStream::connect(address);
+    };
+    net::TcpStream::connect_timeout(address, limit).map_err(|e| {
+        if e.kind() == io::ErrorKind::TimedOut {
+            not_accepted(limit)
+        } else {
+            e
+        }
+    })
+}
+
+/// Connects to the Unix socket at `path`, waiting for at most `limit`, if there is one, while
+/// the backlog of its listener is full. The socket keeps `limit` as its write timeout.
+///
+/// # Errors
+///
+/// Will return `Err` if the connection fails or takes longer than `limit`, or if `limit` is
+/// zero.
+#[cfg(unix)]
+pub fn connect_unix(
+    path: &path::Path,
+    limit: Option<time::Duration>,
+) -> Result<UnixStream, io::Error> {
+    use std::os::{
+        fd::{AsRawFd, FromRawFd},
+        unix::ffi::OsStrExt,
+    };
+
+    let Some(limit) = limit else {
+        return UnixStream::connect(path);
+    };
+
+    // SAFETY: all fields of `sockaddr_un` are integers, for which zero is valid.
+    let mut address = unsafe { mem::zeroed::<libc::sockaddr_un>() };
+    address.sun_family = libc::sa_family_t::try_from(libc::AF_UNIX)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("AF_UNIX: {e}")))?;
+    let name = path.as_os_str().as_bytes();
+    // A zero byte has to follow the name, and none may be in it.
+    if name.is_empty() || name.len() >= address.sun_path.len() || name.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("invalid Unix socket path {}", path.display()),
+        ));
+    }
+    // SAFETY: the name fits in `sun_path`, as just checked, and the two do not overlap.
+    unsafe {
+        ptr::copy_nonoverlapping(
+            name.as_ptr(),
+            address.sun_path.as_mut_ptr().cast::<u8>(),
+            name.len(),
+        );
+    }
+    let address_len = libc::socklen_t::try_from(mem::size_of::<libc::sockaddr_un>())
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("len: {e}")))?;
+
+    // SAFETY: takes no pointer.
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` was just opened, and nothing else owns it.
+    let stream = unsafe { UnixStream::from_raw_fd(fd) };
+    // Linux applies it to `connect` too, which std cannot limit on a Unix socket.
+    stream.set_write_timeout(Some(limit))?;
+
+    // SAFETY: the descriptor is open, and the pointer and length describe `address`, which
+    // `connect` only reads.
+    let res = unsafe {
+        libc::connect(
+            stream.as_raw_fd(),
+            ptr::addr_of!(address).cast::<libc::sockaddr>(),
+            address_len,
+        )
+    };
+    if res == 0 {
+        return Ok(stream);
+    }
+    let error = io::Error::last_os_error();
+    Err(if error.kind() == io::ErrorKind::WouldBlock {
+        not_accepted(limit)
+    } else {
+        error
+    })
+}
+
+/// Waits until `socket` can be read, or written to if `write`, for at most `limit`. Returns
+/// whether it can, which may be wrong if a signal ended the wait.
+///
+/// # Errors
+///
+/// Will return `Err` if the underlying `poll` call fails.
+#[cfg(unix)]
+pub fn wait_ready(
+    socket: &net::TcpStream,
+    write: bool,
+    limit: time::Duration,
+) -> Result<bool, io::Error> {
+    use std::os::fd::AsRawFd;
+
+    let mut poll = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: if write { libc::POLLOUT } else { libc::POLLIN },
+        revents: 0,
+    };
+    // Rounded up, so that a short rest is not a busy loop.
+    let timeout =
+        libc::c_int::try_from(limit.as_millis().saturating_add(1)).unwrap_or(libc::c_int::MAX);
+    // SAFETY: the pointer is to one `pollfd`, as the count says, and its descriptor is open.
+    let res = unsafe { libc::poll(&raw mut poll, 1, timeout) };
+    if res < 0 {
+        let error = io::Error::last_os_error();
+        return if error.kind() == io::ErrorKind::Interrupted {
+            Ok(true)
+        } else {
+            Err(error)
+        };
+    }
+    Ok(0 < res)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use std::os::unix::net::UnixListener;
+
+    const LIMIT: time::Duration = time::Duration::from_secs(1);
+
+    #[test]
+    fn unix_connection_is_limited_while_the_backlog_is_full() {
+        let path = std::env::temp_dir().join(format!("lidi-connect-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+
+        // Until one has to wait: how many fit depends on the system.
+        let mut waiting = Vec::new();
+        let error = loop {
+            let started = time::Instant::now();
+            match connect_unix(&path, Some(LIMIT)) {
+                Ok(stream) => waiting.push(stream),
+                Err(e) => {
+                    assert!(started.elapsed() >= LIMIT);
+                    break e;
+                }
+            }
+        };
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(error.to_string().contains("did not accept"), "{error}");
+
+        listener.accept().unwrap();
+        let connected = connect_unix(&path, Some(LIMIT));
+        std::fs::remove_file(&path).unwrap();
+        assert!(connected.is_ok());
+    }
+
+    #[test]
+    fn unix_socket_that_is_not_there_is_not_waited_for() {
+        let error = connect_unix(path::Path::new("/nonexistent/socket"), Some(LIMIT)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::NotFound);
+        let too_long = "x".repeat(200);
+        let error = connect_unix(path::Path::new(&too_long), Some(LIMIT)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+    }
 }

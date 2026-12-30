@@ -542,7 +542,7 @@ pub struct Receive {
         feature = "command-line",
         clap(
             long,
-            help = "Duration in seconds without data for a client, or without the client reading, before closing the client connection"
+            help = "Duration in seconds without data for a client, or without the client accepting the connection or reading, before closing the client connection (0 to disable)"
         )
     )]
     abort_timeout: Option<u64>,
@@ -618,11 +618,14 @@ impl Receive {
 
     /// Duration without data for a client before its connection is closed, or `None` when disabled.
     ///
-    /// It also limits how long a client may go without reading, so it must be longer than the
-    /// longest pause a client makes.
+    /// It also limits how long a client may take to accept the connection and go without
+    /// reading, so it must be longer than the longest pause a client makes. Unset and `0` both
+    /// mean no limit.
     #[must_use]
     pub fn abort_timeout(&self) -> Option<time::Duration> {
-        self.abort_timeout.map(time::Duration::from_secs)
+        self.abort_timeout
+            .filter(|timeout| 0 < *timeout)
+            .map(time::Duration::from_secs)
     }
 
     /// Returns the TLS configuration, or a default one when none was provided.
@@ -816,4 +819,23 @@ pub(crate) fn parse(file: path::PathBuf) -> Result<Config, Error> {
     let mut content = String::new();
     file.read_to_string(&mut content)?;
     Ok(Config::deserialize(toml::Deserializer::parse(&content)?)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abort_timeout_of_zero_is_none() {
+        let abort_timeout = |seconds| {
+            Receive {
+                abort_timeout: seconds,
+                ..Receive::default()
+            }
+            .abort_timeout()
+        };
+        assert_eq!(abort_timeout(None), None);
+        assert_eq!(abort_timeout(Some(0)), None);
+        assert_eq!(abort_timeout(Some(1)), Some(time::Duration::from_secs(1)));
+    }
 }

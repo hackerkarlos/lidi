@@ -1,4 +1,6 @@
 use lidi_command_utils::config;
+#[cfg(any(feature = "to-tcp", feature = "to-unix"))]
+use lidi_command_utils::socket;
 #[cfg(feature = "to-tls")]
 use lidi_command_utils::tls;
 use lidi_protocol as protocol;
@@ -10,12 +12,6 @@ use std::{io, process, thread, time};
 
 /// How often within the limit a blocked write is tried again.
 const WRITE_ATTEMPTS: u32 = 4;
-
-/// The longest a consumer may accept no byte, if limited: `abort_timeout`, unless that is 0,
-/// which sockets refuse as a timeout.
-fn consumer_limit(abort_timeout: Option<time::Duration>) -> Option<time::Duration> {
-    abort_timeout.filter(|timeout| !timeout.is_zero())
-}
 
 /// A consumer that is given up once it has accepted no byte for `limit`, whose socket has a
 /// write timeout of a fraction of it.
@@ -87,6 +83,7 @@ fn bounded<C: lidi_receive::Client + 'static>(
 struct Lifecycle {
     #[cfg(feature = "to-tls")]
     tls: lidi_command_utils::tls::ClientContext,
+    /// The longest a consumer may let the connection wait, or accept no byte, if limited.
     consumer_limit: Option<time::Duration>,
 }
 
@@ -108,7 +105,7 @@ impl lidi_receive::ClientLifecycle for Lifecycle {
                 }
                 #[cfg(feature = "to-tcp")]
                 {
-                    let client = net::TcpStream::connect(address)?;
+                    let client = socket::connect_tcp(address, self.consumer_limit)?;
                     bounded(
                         client,
                         self.consumer_limit,
@@ -150,7 +147,7 @@ impl lidi_receive::ClientLifecycle for Lifecycle {
                 }
                 #[cfg(feature = "to-unix")]
                 {
-                    let client = unix::net::UnixStream::connect(path)?;
+                    let client = socket::connect_unix(path, self.consumer_limit)?;
                     bounded(
                         client,
                         self.consumer_limit,
@@ -236,7 +233,7 @@ fn main() {
     let lifecycle = Lifecycle {
         #[cfg(feature = "to-tls")]
         tls,
-        consumer_limit: consumer_limit(config.receive.abort_timeout()),
+        consumer_limit: config.receive.abort_timeout(),
     };
 
     let receiver = match lidi_receive::Receiver::new(&config, raptorq, lifecycle) {
@@ -376,13 +373,5 @@ mod tests {
             });
             client.write_all(&[0; 16 * 1024]).unwrap();
         });
-    }
-
-    #[test]
-    fn abort_timeout_of_zero_does_not_limit_consumers() {
-        let second = time::Duration::from_secs(1);
-        assert_eq!(consumer_limit(Some(time::Duration::ZERO)), None);
-        assert_eq!(consumer_limit(Some(second)), Some(second));
-        assert_eq!(consumer_limit(None), None);
     }
 }

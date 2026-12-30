@@ -140,6 +140,8 @@
 
 **Components:** `lidi-command-utils/src/tls.rs`
 
+**Handshake limit:** `lidi-send` accepts the TLS clients of an endpoint one after the other. One that has not completed its handshake after 5 seconds (not configurable) is dropped, so that it cannot keep the others out for longer.
+
 **Configuration parameters** (under `[send.tls]` / `[receive.tls]`):
 - `key`: path to the PEM private key file
 - `certificate`: path to the PEM certificate file
@@ -181,8 +183,8 @@ Example: `tcp[hash=true]:127.0.0.1:4000`
 - **Purpose:** Clean recovery after a network interruption
 
 ### abort_timeout
-- **Default:** disabled (no timeout)
-- **Behaviour:** If a client receives no data for this duration, its connection is closed. So is the connection of a TCP, TLS or Unix client that accepts no data for this duration, or that does not answer the TLS handshake for this duration. The limit is on each pause, not on the whole transfer, which a slow client can make much longer than this duration. Over TLS, progress is only seen a record at a time: a TLS client must take at least one record (up to 16 kB) within the duration
+- **Default:** disabled (no timeout); `0` means the same
+- **Behaviour:** If a client receives no data for this duration, its connection is closed. So is the connection of a TCP, TLS or Unix client that does not accept the connection, does not answer the TLS handshake, or accepts no data for this duration. The limit is on each pause, not on the whole transfer, which a slow client can make much longer than this duration. Over TLS, progress is only seen a record at a time: a TLS client must take at least one record (up to 16 kB) within the duration
 - **Choosing a value:** it must be longer than the longest pause a client makes
 - **Purpose:** Reclaim resources from stale or disconnected downstream clients
 

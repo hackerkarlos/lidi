@@ -4,6 +4,10 @@ use std::{fmt, io, net, os, time};
 const CLOSE_SILENCE: time::Duration = time::Duration::from_millis(100);
 const CLOSE_WAIT: time::Duration = time::Duration::from_secs(1);
 
+/// How long a client of [`TcpListener`] may take for its whole handshake, during which no other
+/// client is accepted.
+const HANDSHAKE_LIMIT: time::Duration = time::Duration::from_secs(5);
+
 pub enum Error {
     Config(String),
     Io(io::Error),
@@ -143,8 +147,8 @@ impl TcpStream {
         Self::connect_with_timeout(context, sockaddr, None)
     }
 
-    /// Like [`Self::connect`], but with a `timeout` also gives up when the server lets a read
-    /// or a write of the handshake wait that long. Afterwards reads wait without limit, and
+    /// Like [`Self::connect`], but with a `timeout` also gives up when the server lets the
+    /// connection, or a read or a write of the handshake, wait that long. Afterwards reads wait without limit, and
     /// writes keep the timeout: see [`Self::set_write_timeout`].
     ///
     /// # Errors
@@ -155,7 +159,7 @@ impl TcpStream {
         sockaddr: &net::SocketAddr,
         timeout: Option<time::Duration>,
     ) -> Result<Self, Error> {
-        let stream = net::TcpStream::connect(sockaddr)?;
+        let stream = crate::socket::connect_tcp(sockaddr, timeout)?;
         crate::socket::set_reset_on_close(&stream, true)?;
         stream.set_read_timeout(timeout)?;
         stream.set_write_timeout(timeout)?;
@@ -317,12 +321,44 @@ impl TcpListener {
 
     pub fn accept(&self) -> Result<Result<(TcpStream, net::SocketAddr), Error>, Error> {
         let (stream, client_addr) = self.listener.accept()?;
-        Ok(self
-            .tls
-            .accept(stream)
-            .map(|stream| (TcpStream(stream), client_addr))
-            .map_err(Error::OpensslHandshakeError))
+        Ok(accept_within(&self.tls, stream, HANDSHAKE_LIMIT)
+            .map(|stream| (TcpStream(stream), client_addr)))
     }
+}
+
+/// The server side of the handshake on `stream`, given up after `limit` as a whole: a timeout
+/// of the socket would start again with every byte that the client sends.
+fn accept_within(
+    tls: &openssl::ssl::SslAcceptor,
+    stream: net::TcpStream,
+    limit: time::Duration,
+) -> Result<openssl::ssl::SslStream<net::TcpStream>, Error> {
+    let started = time::Instant::now();
+    stream.set_nonblocking(true)?;
+
+    let mut result = tls.accept(stream);
+    let stream = loop {
+        let handshake = match result {
+            Ok(stream) => break stream,
+            Err(openssl::ssl::HandshakeError::WouldBlock(handshake)) => handshake,
+            Err(e) => return Err(e.into()),
+        };
+        let left = limit.saturating_sub(started.elapsed());
+        let write = handshake.error().code() == openssl::ssl::ErrorCode::WANT_WRITE;
+        if left.is_zero() || !crate::socket::wait_ready(handshake.get_ref(), write, left)? {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!(
+                    "the client did not complete the handshake within {} seconds",
+                    limit.as_secs()
+                ),
+            )));
+        }
+        result = handshake.handshake();
+    };
+
+    stream.get_ref().set_nonblocking(false)?;
+    Ok(stream)
 }
 
 pub(crate) fn init() {
@@ -375,22 +411,28 @@ mod tests {
         }
     }
 
-    /// A connection on which `PAYLOAD` is sent and nothing more fits, with its peer, which
-    /// has read nothing yet, and the number of bytes of filler after the payload.
-    fn full_connection() -> (TcpStream, TcpStream, usize) {
+    /// The client and the server of a connection.
+    fn connection() -> (TcpStream, TcpStream) {
         let listener = listener();
         let address = listener.listener.local_addr().unwrap();
         let server = thread::spawn(move || listener.accept());
 
         let context = ClientContext::try_from(&crate::config::TlsConfig::default())
             .unwrap_or_else(|e| panic!("{e}"));
-        let mut client = TcpStream::connect_with_timeout(&context, &address, Some(PATIENCE))
+        let client = TcpStream::connect_with_timeout(&context, &address, Some(PATIENCE))
             .unwrap_or_else(|e| panic!("{e}"));
         let (peer, _) = server
             .join()
             .unwrap()
             .and_then(|accepted| accepted)
             .unwrap_or_else(|e| panic!("{e}"));
+        (client, peer)
+    }
+
+    /// A connection on which `PAYLOAD` is sent and nothing more fits, with its peer, which
+    /// has read nothing yet, and the number of bytes of filler after the payload.
+    fn full_connection() -> (TcpStream, TcpStream, usize) {
+        let (mut client, peer) = connection();
         client.write_all(&PAYLOAD).unwrap();
 
         // Under the TLS layer, so that no record is left half written there. The peer has to
@@ -406,6 +448,48 @@ mod tests {
         }
 
         (client, peer, filler)
+    }
+
+    /// A client that sends the start of a record, one byte at a time and never all of it.
+    #[test]
+    fn handshake_that_trickles_in_is_given_up() {
+        let listener = listener();
+        let mut client = net::TcpStream::connect(listener.listener.local_addr().unwrap()).unwrap();
+        let (stream, _) = listener.listener.accept().unwrap();
+        let limit = 5 * TIMEOUT;
+
+        let trickle = thread::spawn(move || {
+            // A handshake record of 16 kB is announced. Ends when the server has closed.
+            let mut record = [0x16, 3, 1, 0x40, 0].into_iter().chain([0; 1000]);
+            while record
+                .next()
+                .is_some_and(|b| client.write_all(&[b]).is_ok())
+            {
+                thread::sleep(TIMEOUT / 10);
+            }
+        });
+        let started = time::Instant::now();
+        let error = accept_within(&listener.tls, stream, limit).err().unwrap();
+        let elapsed = started.elapsed();
+        trickle.join().unwrap();
+
+        assert!(
+            matches!(&error, Error::Io(e) if e.kind() == io::ErrorKind::TimedOut),
+            "{error}"
+        );
+        assert!(limit <= elapsed && elapsed < 2 * limit, "{elapsed:?}");
+    }
+
+    #[test]
+    fn accepted_client_is_read_without_a_time_limit() {
+        let (mut client, mut server) = connection();
+        let reader = thread::spawn(move || {
+            let mut data = [0; 4];
+            server.read_exact(&mut data).map(|()| data)
+        });
+        thread::sleep(2 * TIMEOUT);
+        client.write_all(b"late").unwrap();
+        assert_eq!(reader.join().unwrap().unwrap(), *b"late");
     }
 
     #[test]
