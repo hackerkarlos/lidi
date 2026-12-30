@@ -339,13 +339,24 @@ Restart `lidi-receive` afterwards. It logs `UDP socket recv buffer may be too
 small` when the kernel gives it less. For the ring of the network card
 (`ethtool -g`, `ethtool -G`) see `doc/tweaking.rst`.
 
-## Rollback
+## Upgrade and rollback
 
-2.1.1 and 3.1 cannot talk to each other: roll back **both sides together**, to
-the tag `stable-2.1.1` with the saved 2.1.1 binaries, and restart
-`lidi-receive` afterwards. Follow
-["Rolling back to 2.1.1"](../ansible/README.md#rolling-back-to-211), the tested
-path. Before an upgrade, make sure you have the tag and the binaries.
+2.1.1 and 3.1 cannot talk to each other. While the two sides differ,
+`lidi-send` still accepts data, and it is lost. Upgrade, or roll back, **both
+sides together**:
+
+1. Before an upgrade, **save the 2.1.1 inventory** as it is, `ansible/` at tag
+   `stable-2.1.1` and the 2.1.1 binaries.
+2. **Stop the producers** and let the transfers under way finish.
+3. Run the playbook on both sides. For a rollback: the playbook of the tag with
+   the saved 2.1.1 inventory and binaries, then restart `lidi-receive`.
+4. **Compare the versions** of both sides.
+5. **Send a test transfer and compare its SHA-256** on both sides.
+6. **Only then start the producers again.**
+
+The commands are in ["Upgrading from 2.1.1"](../ansible/README.md#upgrading-from-211)
+and ["Rolling back to 2.1.1"](../ansible/README.md#rolling-back-to-211), the
+tested path.
 
 The alert rules, dashboard and Zabbix template here are for 3.1. After a
 rollback, use the dashboard and scrape configuration of the tag. It has no alert

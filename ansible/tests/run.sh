@@ -164,6 +164,17 @@ transfer() (
     ok "$label: $size MiB arrived with the same SHA-256"
 ) 9>"$TRANSFER_LOCK"
 
+# versions <regex>: the command of the README shows this version on both sides
+versions() {
+    local pair host side line
+    for pair in "low send" "high receive"; do
+        read -r host side <<<"$pair"
+        line=$("$host" sh -c "journalctl -u lidi-$side | grep ' version ' | tail -n1")
+        grep -Eq " version $1" <<<"$line" || fail "lidi-$side: version $1 expected, got '$line'"
+    done
+    ok "both sides log version $1"
+}
+
 services_ready() {
     wait_for 15 active low lidi-send.service || fail "lidi-send is not active"
     wait_for 15 active high lidi-receive.service || fail "lidi-receive is not active"
@@ -596,8 +607,7 @@ else
     step "roll back to 2.1.1 with the playbook at stable-2.1.1"
     ctl mkdir -p /work/stable
     docker exec -i "$CTL" tar -x -C /work/stable <"$TMP/stable.tar"
-    docker exec --workdir /work/stable/ansible "$CTL" ansible-playbook -i /work/ansible/tests/inventory.yml \
-        -e lidi_binary_send_path=/rollback/diode-send -e lidi_binary_receive_path=/rollback/diode-receive \
+    docker exec --workdir /work/stable/ansible "$CTL" ansible-playbook -i /work/ansible/tests/inventory-2.1.1.yml \
         site.yml >"$TMP/rollback.log" 2>&1 || { cat "$TMP/rollback.log"; fail "the 2.1.1 playbook failed"; }
     # as its ROLLBACK.md says: the receiver restarts before 2.1.1 applies its sysctl
     high systemctl restart lidi-receive
@@ -636,3 +646,5 @@ if [ "${LIDI_SKIP_ROLLBACK:-}" = 1 ]; then
 else
     VERDICT="all checks passed"
 fi
+    versions '2\.'
+    versions '3\.1\.'

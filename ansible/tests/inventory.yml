@@ -21,3 +21,4 @@ all:
           lidi_binary_receive_path: /bins/release/lidi-receive
           lidi_receive_from: "10.250.7.2:6000"
           lidi_receive_to_tcp: "127.0.0.1:7000"
+          lidi_receive_abort_timeout: 60

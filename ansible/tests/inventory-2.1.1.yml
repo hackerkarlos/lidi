@@ -1,0 +1,22 @@
+# The inventory saved before the upgrade, with which run.sh rolls back to 2.1.1.
+# 2.1.1 takes its timeout as text: the number that 3.1 accepts stops its playbook.
+all:
+  vars:
+    ansible_user: root
+  children:
+    lidi_send:
+      hosts:
+        low:
+          lidi_install_method: binary
+          lidi_binary_send_path: /rollback/diode-send
+          lidi_send_from_tcp: "127.0.0.1:5000"
+          lidi_send_to: "10.250.7.2:6000"
+          lidi_send_static_arp: false
+    lidi_receive:
+      hosts:
+        high:
+          lidi_install_method: binary
+          lidi_binary_receive_path: /rollback/diode-receive
+          lidi_receive_from: "10.250.7.2:6000"
+          lidi_receive_to_tcp: "127.0.0.1:7000"
+          lidi_receive_abort_timeout: "60"

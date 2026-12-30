@@ -273,17 +273,25 @@ The high (receive) side typically has no path to GitHub or crates.io. Use
 
 ## Upgrading from 2.1.1
 
-**Both sides in the same maintenance window**: while only one is upgraded,
-nothing gets through.
+Upgrade **both sides in the same maintenance window, with the producers
+stopped**. While the two sides differ nothing gets through, and `lidi-send`
+still accepts data: it is lost, and HIGH cannot tell LOW.
 
-1. Keep what you need to roll back (see below).
-2. In the inventory, delete the removed variables, set `lidi_source_version`
-   (or the binary paths and SHA-256s), and check `lidi_repair_pct` and
-   `lidi_block_bytes` if you had set them. Delete a `lidi_source_repo` that
-   points at upstream, and any `lidi_source_dir`.
-3. Run the playbook on both sides. The units keep their names and are
+1. **Save what a rollback needs**: the inventory you deployed 2.1.1 with, as it
+   is, with any `group_vars/` and `host_vars/` beside it; `ansible/` at tag
+   `stable-2.1.1`; and the two 2.1.1 binaries.
+2. In a **copy** of the inventory, delete the removed variables, set
+   `lidi_source_version` (or the binary paths and SHA-256s), and check
+   `lidi_repair_pct` and `lidi_block_bytes` if you had set them. Delete a
+   `lidi_source_repo` that points at upstream, and any `lidi_source_dir`.
+3. **Stop the producers**, and wait until the transfers under way have reached
+   the consumer.
+4. **Run the playbook on both sides.** The units keep their names and are
    restarted on the new binaries; the old command-line settings are gone.
-4. Send a test file and compare its SHA-256 on both sides.
+5. **Compare the versions**: see "Checking both sides" below. Both must show
+   3.1.0, built from the same commit.
+6. **Send a test transfer and compare its hash** (see below).
+7. **Only then start the producers again.**
 
 Afterwards:
 
@@ -297,23 +305,58 @@ Afterwards:
 - File transfer tools are separate: replace `diode-send-file` /
   `diode-receive-file` with `lidi-file-send` / `lidi-file-receive`.
 
-### Rolling back to 2.1.1
+### Checking both sides
 
-Roll back both sides together, with the `ansible/` directory at tag
-`stable-2.1.1` and the saved 2.1.1 binaries. The same inventory works (2.1.1
-ignores the new variables). Do not use its default `source` method, which
-builds upstream's `master`.
+The version that runs, on LOW and on HIGH:
 
 ```bash
-ansible-playbook -i inventory.yml site.yml \
-    -e lidi_install_method=binary \
-    -e lidi_binary_send_path=/path/to/diode-send \
-    -e lidi_binary_receive_path=/path/to/diode-receive
-ansible lidi_receive -i inventory.yml -b -m systemd -a "name=lidi-receive state=restarted"
+sudo journalctl -u lidi-send | grep ' version ' | tail -n1      # LOW
+sudo journalctl -u lidi-receive | grep ' version ' | tail -n1   # HIGH
 ```
 
-The restart is needed: the 2.1.1 playbook restarts the receiver before it
-applies its larger kernel buffer.
+The version number does not tell two commits apart: check also that both sides
+got the same `lidi_source_version`, or binaries of the same build.
+
+A test transfer. On HIGH, stop the consumer and take its place:
+
+```bash
+nc -l 7000 > /tmp/test.bin        # the port of lidi_receive_to_tcp
+```
+
+On a producer:
+
+```bash
+head -c 10000000 /dev/urandom > /tmp/test.bin
+sha256sum /tmp/test.bin
+nc -N <sender_host> 5000 < /tmp/test.bin
+```
+
+Then run `sha256sum /tmp/test.bin` on HIGH: the two must be equal. Start the
+consumer again.
+
+### Rolling back to 2.1.1
+
+Roll back both sides together, in the same way:
+
+1. **Stop the producers** and let the transfers under way finish.
+2. Run the playbook of `ansible/` at tag `stable-2.1.1`, with the **saved 2.1.1
+   inventory** and the saved binaries. Do not use the 3.1 inventory: its numbers,
+   such as `lidi_receive_abort_timeout: 60`, stop the 2.1.1 playbook. Do not use
+   its default `source` method, which builds upstream's `master`.
+
+   ```bash
+   ansible-playbook -i inventory-2.1.1.yml site.yml \
+       -e lidi_install_method=binary \
+       -e lidi_binary_send_path=/path/to/diode-send \
+       -e lidi_binary_receive_path=/path/to/diode-receive
+   ansible lidi_receive -i inventory-2.1.1.yml -b -m systemd -a "name=lidi-receive state=restarted"
+   ```
+
+   The restart is needed: the 2.1.1 playbook restarts the receiver before it
+   applies its larger kernel buffer.
+3. **Compare the versions** (the commands above): both must show 2.1.1.
+4. **Send a test transfer and compare its hash.**
+5. **Only then start the producers again.**
 
 ## Operating
 
