@@ -22,12 +22,6 @@ lidi_config_dir: /etc/lidi
 lidi_install_method: source
 lidi_source_repo: "https://github.com/hackerkarlos/lidi.git"
 # lidi_source_version has no default: set a full 40-hex commit ("source" mode).
-# rustup, the clone and the build run as this user, which the services do not
-# run as, in a home the service user cannot write: root installs what it builds.
-lidi_build_user: lidi-build
-lidi_build_group: lidi-build
-lidi_build_home: /var/lib/lidi-build
-lidi_source_dir: "{{ lidi_build_home }}/src/lidi"
 lidi_force_rebuild: false        # set true to rebuild from a clean target directory
 
 # Only used when lidi_install_method == "binary"

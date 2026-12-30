@@ -21,7 +21,10 @@
 #                       2.1.1 rollback check is not run, and the last line says
 #                       "passed, ROLLBACK NOT TESTED".
 #
-# The containers and the network are removed on exit. The images and the cargo
+# It starts two sets of containers, each on its own network: static ARP and the
+# interrupted run are tested on the second while the rest runs on the first.
+#
+# The containers and the networks are removed on exit. The images and the cargo
 # volumes stay as caches; their names start with lidi-ansible-test.
 set -euo pipefail
 
@@ -37,21 +40,38 @@ DEFAULT_RMEM=30670500
 TMP=$(mktemp -d)
 START=$SECONDS
 VERDICT=FAILED
+# A second set of containers, on its own network, runs beside the first one.
+SIDE=$RUN-side
+side_pid=
+# The two sets take turns at sending: a transfer must not lose datagrams to the other.
+TRANSFER_LOCK=$TMP/transfer.lock
 
 cleanup() {
     local status=$?
     trap - EXIT
+    # not killed: a docker command of its own could outlive it and leave a container
+    side_result || status=1
     if [ "$status" -ne 0 ]; then
-        for host in "$LOW" "$HIGH"; do
+        for host in "$LOW" "$HIGH" "$SIDE-low" "$SIDE-high"; do
             echo "--- journal of $host"
             docker exec "$host" journalctl --no-pager -n 40 -u 'lidi-*' 2>/dev/null || true
         done
     fi
-    docker rm -f -v "$LOW" "$HIGH" "$CTL" >/dev/null 2>&1 || true
-    docker network rm "$NET" >/dev/null 2>&1 || true
+    docker rm -f -v "$LOW" "$HIGH" "$CTL" "$SIDE-low" "$SIDE-high" "$SIDE-ctl" >/dev/null 2>&1 || true
+    docker network rm "$NET" "$SIDE" >/dev/null 2>&1 || true
     rm -rf "$TMP"
     echo "run.sh: $VERDICT (exit $status) after $((SECONDS - START)) s"
     exit "$status"
+}
+# side_result: wait for the second set of containers, show its output, return its status
+side_result() {
+    [ -n "$side_pid" ] || return 0
+    local status=0
+    wait "$side_pid" || status=$?
+    side_pid=
+    echo "-- beside the steps above, on a second pair of hosts:"
+    cat "$TMP/side.log"
+    return "$status"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
@@ -125,7 +145,8 @@ new_file() { # new_file <MiB>: a random file on LOW, prints its SHA-256
 }
 
 # transfer <label> [MiB] [socat address of the source]: a file through LOW must reach HIGH unchanged
-transfer() {
+transfer() (
+    flock 9
     local label=$1 size=${2:-10} sum got
     shift
     [ $# -eq 0 ] || shift
@@ -141,13 +162,115 @@ transfer() {
     got=$(high sha256sum /root/out | cut -d' ' -f1)
     [ "$got" = "$sum" ] || fail "$label: received $(high stat -c %s /root/out) bytes, SHA-256 differs"
     ok "$label: $size MiB arrived with the same SHA-256"
-}
+) 9>"$TRANSFER_LOCK"
 
 services_ready() {
     wait_for 15 active low lidi-send.service || fail "lidi-send is not active"
     wait_for 15 active high lidi-receive.service || fail "lidi-receive is not active"
     wait_for 15 listening low -ltn 127.0.0.1:5000 || fail "lidi-send does not listen"
     wait_for 15 listening high -lun "$LINK_HIGH:6000" || fail "lidi-receive does not listen"
+}
+
+# start_lane [docker run options of the controller]: network $NET with $LOW, $HIGH and $CTL
+start_lane() {
+    docker network create "$NET" >/dev/null
+    for pair in "$LOW:low" "$HIGH:high"; do
+        docker run -d --name "${pair%:*}" --hostname "${pair#*:}" --network "$NET" --network-alias "${pair#*:}" \
+            --privileged --cgroupns=private --tmpfs /run --tmpfs /run/lock "$ID-target" >/dev/null
+    done
+    docker run -d --name "$CTL" --network "$NET" --init -v "$ID-cargo-target:/bins:ro" \
+        -v "$REPO:/repo:ro" "$@" "$ID-controller" sleep 3600 >/dev/null
+
+    ctl sh -c 'mkdir -p /root/.ssh /work && ssh-keygen -q -t ed25519 -N "" -f /root/.ssh/id_ed25519
+    cp -a /repo/ansible /work/ansible
+    cd /bins/release && printf "{\"lidi_binary_send_sha256\": \"%s\", \"lidi_binary_receive_sha256\": \"%s\"}\n" \
+        "$(sha256sum lidi-send | cut -d" " -f1)" "$(sha256sum lidi-receive | cut -d" " -f1)" > /work/checksums.json'
+    key=$(ctl cat /root/.ssh/id_ed25519.pub)
+    booted() {
+        case $(docker exec "$1" systemctl is-system-running) in
+            running | degraded) ;;
+            *) return 1 ;;
+        esac
+    }
+    for host in "$LOW" "$HIGH"; do
+        wait_for 60 booted "$host" \
+            || fail "systemd did not start in $host"
+        # the guard of the Docker VM's kernel: see systemd.Dockerfile
+        docker exec "$host" grep -q ' /proc/sys ro,' /proc/self/mountinfo || fail "/proc/sys is writable in $host"
+        docker exec "$host" sh -c "echo '$key' > /root/.ssh/authorized_keys"
+        wait_for 30 ctl ssh -o StrictHostKeyChecking=no "root@${host##*-}" true || fail "no ssh to $host"
+    done
+    low ip addr add "$LINK_LOW/24" dev eth0
+    high ip addr add "$LINK_HIGH/24" dev eth0
+    # What lidi-receive finds in net.core.rmem_max each time systemd starts it.
+    high sh -c 'mkdir -p /etc/systemd/system/lidi-receive.service.d && printf "%s\n" "[Service]" \
+        "ExecStartPre=+/bin/sh -c \"cat /proc/sys/net/core/rmem_max >> /var/log/rmem-at-start\"" \
+        > /etc/systemd/system/lidi-receive.service.d/test.conf && systemctl daemon-reload'
+}
+
+# Steps that need only an installation of their own.
+side_lane() {
+    LOW=$SIDE-low HIGH=$SIDE-high CTL=$SIDE-ctl NET=$SIDE TMP=$TMP/side
+    mkdir "$TMP"
+    start_lane
+    step "first run for static ARP and the interrupted run"
+    play_ok first
+    services_ready
+
+    step "static ARP, with the neighbour unit before lidi-send"
+    # A container has no udev, hence no device unit: this copy of the template goes without it.
+    ctl sed -i '/lidi_send_neigh_device_unit/d' /work/ansible/roles/lidi_send/templates/lidi-static-neigh.service.j2
+    mac=$(high cat /sys/class/net/eth0/address)
+    other=02:00:00:00:00:01
+    arp() {
+        printf '{"lidi_send_static_arp": true, "lidi_send_interface": "eth0", "lidi_receive_mac": "%s"}' "$1"
+    }
+    pinned() { # pinned <MAC>: the permanent entry for HIGH on LOW
+        grep -qi "lladdr $1 .*PERMANENT" <<<"$(low ip neigh show "$LINK_HIGH" dev eth0)"
+    }
+    play_ok arp -e "$(arp "$mac")"
+    services_ready
+    pinned "$mac" || fail "no permanent entry for HIGH"
+    transfer "with static ARP"
+    second_run_unchanged arp-second -e "$(arp "$mac")"
+    # fail between the new neighbour unit and the new lidi-send unit
+    low sh -c 'f=/etc/systemd/system/lidi-send.service; mount --bind $f $f && mount -o remount,ro,bind $f'
+    ! play arp-interrupted --limit lidi_send -e "$(arp "$other")" || fail "the play succeeded with a read-only unit"
+    low grep -q "$other" /etc/systemd/system/lidi-static-neigh.service || fail "it failed too early"
+    low umount /etc/systemd/system/lidi-send.service
+    play_ok arp-resumed --limit lidi_send -e "$(arp "$other")"
+    pinned "$other" || fail "the neighbour unit was not restarted on the new MAC"
+    wait_for 15 active low lidi-send || fail "lidi-send is not active on the new MAC"
+    play_ok arp-back --limit lidi_send -e "$(arp "$mac")"
+    services_ready
+    pinned "$mac" || fail "the entry did not change back"
+    transfer "with the MAC changed back"
+
+    step "static ARP turned off again"
+    play_ok arp-off
+    services_ready
+    low sh -c 'for path in /etc/systemd/system/lidi-static-neigh* /etc/lidi/lidi-send-neigh.applied; do
+        [ ! -e "$path" ] || exit 1
+done' || fail "static ARP turned off left files behind"
+    ok "the unit and its record are gone"
+
+    step "a run that fails before the restart is made good by the next one"
+    # no raise of rmem_max in this run, which would restart the receiver by itself
+    high sh -c 'echo 97536000 > /proc/sys/net/core/rmem_max
+    mount --bind /etc/sysctl.d /etc/sysctl.d && mount -o remount,ro,bind /etc/sysctl.d'
+    pid=$(pid_of high lidi-receive)
+    ! play interrupted -e lidi_repair_pct=6 || fail "the play succeeded with a read-only /etc/sysctl.d"
+    high grep -qx 'repair = 6' /etc/lidi/lidi-receive.toml || fail "it failed before writing the configuration"
+    [ "$(pid_of high lidi-receive)" = "$pid" ] || fail "it failed after restarting lidi-receive"
+    high umount /etc/sysctl.d
+    play_ok resumed -e lidi_repair_pct=6
+    [ "$(pid_of high lidi-receive)" != "$pid" ] || fail "lidi-receive still runs with the old configuration"
+    grep -qF '+ 10 repair' <<<"$(high journalctl --no-pager -u lidi-receive | grep 'RaptorQ block' | tail -n1)" \
+        || fail "lidi-receive does not run with repair 6"
+    services_ready
+    ok "the next run restarted lidi-receive on the new configuration"
+    transfer "after the resumed run"
+    second_run_unchanged resumed-second -e lidi_repair_pct=6
 }
 
 # --- setup ------------------------------------------------------------------
@@ -178,41 +301,11 @@ wait "$image_target" || { cat "$TMP/image-target.log"; fail "target image"; }
 wait "$image_controller" || { cat "$TMP/image-controller.log"; fail "controller image"; }
 
 step "start the containers"
-docker network create "$NET" >/dev/null
-for pair in "$LOW:low" "$HIGH:high"; do
-    docker run -d --name "${pair%:*}" --hostname "${pair#*:}" --network "$NET" --network-alias "${pair#*:}" \
-        --privileged --cgroupns=private --tmpfs /run --tmpfs /run/lock "$ID-target" >/dev/null
-done
+side_lane >"$TMP/side.log" 2>&1 &
+side_pid=$!
 rollback_mount=()
 [ "${LIDI_SKIP_ROLLBACK:-}" = 1 ] || rollback_mount=(-v "$ROLLBACK_BIN:/rollback:ro")
-docker run -d --name "$CTL" --network "$NET" --init -v "$ID-cargo-target:/bins:ro" \
-    -v "$REPO:/repo:ro" "${rollback_mount[@]}" "$ID-controller" sleep 3600 >/dev/null
-
-ctl sh -c 'mkdir -p /root/.ssh /work && ssh-keygen -q -t ed25519 -N "" -f /root/.ssh/id_ed25519
-    cp -a /repo/ansible /work/ansible
-    cd /bins/release && printf "{\"lidi_binary_send_sha256\": \"%s\", \"lidi_binary_receive_sha256\": \"%s\"}\n" \
-        "$(sha256sum lidi-send | cut -d" " -f1)" "$(sha256sum lidi-receive | cut -d" " -f1)" > /work/checksums.json'
-key=$(ctl cat /root/.ssh/id_ed25519.pub)
-booted() {
-    case $(docker exec "$1" systemctl is-system-running) in
-        running | degraded) ;;
-        *) return 1 ;;
-    esac
-}
-for host in "$LOW" "$HIGH"; do
-    wait_for 60 booted "$host" \
-        || fail "systemd did not start in $host"
-    # the guard of the Docker VM's kernel: see systemd.Dockerfile
-    docker exec "$host" grep -q ' /proc/sys ro,' /proc/self/mountinfo || fail "/proc/sys is writable in $host"
-    docker exec "$host" sh -c "echo '$key' > /root/.ssh/authorized_keys"
-    wait_for 30 ctl ssh -o StrictHostKeyChecking=no "root@${host##*-}" true || fail "no ssh to $host"
-done
-low ip addr add "$LINK_LOW/24" dev eth0
-high ip addr add "$LINK_HIGH/24" dev eth0
-# What lidi-receive finds in net.core.rmem_max each time systemd starts it.
-high sh -c 'mkdir -p /etc/systemd/system/lidi-receive.service.d && printf "%s\n" "[Service]" \
-    "ExecStartPre=+/bin/sh -c \"cat /proc/sys/net/core/rmem_max >> /var/log/rmem-at-start\"" \
-    > /etc/systemd/system/lidi-receive.service.d/test.conf && systemctl daemon-reload'
+start_lane "${rollback_mount[@]}"
 
 # ansible-lint runs beside the rest and is checked at the end.
 docker exec --workdir /work/ansible "$CTL" ansible-lint >"$TMP/lint.log" 2>&1 &
@@ -261,7 +354,8 @@ src='{"lidi_install_method": "source"}'
 ctl sh -c 'mkdir -p /work/override
     printf "all:\n  children:\n    lidi_receive:\n      hosts:\n        high:\n          lidi_block_bytes: 100000\n" > /work/override/block.yml
     printf "all:\n  children:\n    lidi_receive:\n      hosts:\n        high:\n          lidi_mtu: 9000\n" > /work/override/mtu.yml
-    printf "all:\n  children:\n    lidi_receive:\n      hosts:\n        high:\n          lidi_repair_pct: 10\n" > /work/override/repair.yml'
+    printf "all:\n  children:\n    lidi_receive:\n      hosts:\n        high:\n          lidi_repair_pct: 10\n" > /work/override/repair.yml
+    printf "all:\n  children:\n    lidi_send:\n      hosts:\n        low:\n          lidi_build_home: /var/lib/other\n" > /work/override/build.yml'
 
 check batch "lidi_batch was removed" -e '{"lidi_batch": 64}'
 check heartbeat "lidi_send_heartbeat was removed: use lidi_heartbeat_secs" -e '{"lidi_send_heartbeat": "5"}'
@@ -305,13 +399,34 @@ check legacy-buffer "lidi_receive_udp_buffer_bytes was removed" \
 socket_dir="must be in a directory of its own"
 check socket-root "lidi_send_from_unix $socket_dir" -e '{"lidi_send_from_unix": "/in.sock"}'
 check socket-home "lidi_send_from_unix $socket_dir" -e '{"lidi_send_from_unix": "/var/lib/lidi/in.sock"}'
-check socket-etc "lidi_send_from_unix $socket_dir" -e '{"lidi_send_from_unix": "/etc//lidi/in.sock"}'
+check socket-etc "lidi_send_from_unix $socket_dir" -e '{"lidi_send_from_unix": "/etc/lidi/in.sock"}'
 check socket-run "lidi_receive_to_unix $socket_dir" \
     -e '{"lidi_receive_to_tcp": "", "lidi_receive_to_unix": "/run/out.sock"}'
-commit='{"lidi_install_method": "source", "lidi_source_version": "0000000000000000000000000000000000000000"}'
-check build-user "lidi_build_user must not be lidi_user" -e "$commit" -e lidi_build_user=lidi
-check build-home "lidi_build_home must be outside lidi_home" -e "$commit" -e lidi_build_home=/var/lib/lidi/build
-check build-tree "lidi_source_dir must be inside lidi_build_home" -e "$commit" -e lidi_source_dir=/var/lib/lidi/src
+# other spellings of those directories
+plain="must be written plainly"
+check socket-dot "lidi_receive_to_unix $plain" \
+    -e '{"lidi_receive_to_tcp": "", "lidi_receive_to_unix": "/run/./out.sock"}'
+check socket-dotdot "lidi_send_from_unix $plain" -e '{"lidi_send_from_unix": "/var/lib/lidi/sock/../in.sock"}'
+check socket-slashes "lidi_send_from_unix $plain" -e '{"lidi_send_from_unix": "/run//in.sock"}'
+check home-spelling "lidi_home $plain" -e lidi_home=/var/lib/./lidi
+check home-slash "lidi_home $plain" -e lidi_home=/var/lib/lidi/
+apart="lidi_home must be apart from /var/lib/lidi-build"
+check home-above "$apart" -e lidi_home=/var/lib
+check home-equal "$apart" -e lidi_home=/var/lib/lidi-build
+check home-below "$apart" -e lidi_home=/var/lib/lidi-build/service
+check user-is-builder "lidi_user must not be lidi-build" -e lidi_user=lidi-build
+for name in lidi_build_user lidi_build_group lidi_build_home lidi_source_dir; do
+    check "set-$name" "$name is not a setting" -e "$name=/var/lib/other"
+done
+check set-in-inventory "lidi_build_home is not a setting" -i tests/inventory.yml -i /work/override/build.yml
+# a port the sender's run reads from the receiver's settings
+check peer-fraction "high: lidi_receive_from must end in a port" --limit lidi_send \
+    -e '{"lidi_receive_from": "10.250.7.2:6000.5"}'
+check peer-range "high: lidi_receive_from must end in a port" --limit lidi_send \
+    -e '{"lidi_receive_from": "10.250.7.2:65536"}'
+check peer-send "low: lidi_send_to must end in a port" --limit lidi_receive -e '{"lidi_send_to": "10.250.7.2"}'
+# only the receiver's value is wrong: its own check says so
+check receive-port "lidi_receive_from must be <IPv4 address or host name>:<port>" -e '{"lidi_receive_from": "10.250.7.2:65536"}'
 check port-differs "LOW and HIGH differ" -e '{"lidi_receive_from": "10.250.7.2:6001"}'
 check block-differs "LOW and HIGH differ" -i tests/inventory.yml -i /work/override/block.yml --limit lidi_send
 check mtu-differs "LOW and HIGH differ" -i tests/inventory.yml -i /work/override/mtu.yml --limit lidi_receive
@@ -404,24 +519,6 @@ rejected installed "lidi_receive_abort_timeout must be" -e '{"lidi_receive_abort
 [ "$before" = "$(high stat -c %Y /etc/lidi/lidi-receive.toml /etc/sysctl.d/60-lidi.conf; pid_of high lidi-receive; pid_of low lidi-send)" ] \
     || fail "a rejected play changed files or restarted a service"
 
-step "a run that fails before the restart is made good by the next one"
-# no raise of rmem_max in this run, which would restart the receiver by itself
-high sh -c 'echo 97536000 > /proc/sys/net/core/rmem_max
-    mount --bind /etc/sysctl.d /etc/sysctl.d && mount -o remount,ro,bind /etc/sysctl.d'
-pid=$(pid_of high lidi-receive)
-! play interrupted -e lidi_repair_pct=6 || fail "the play succeeded with a read-only /etc/sysctl.d"
-high grep -qx 'repair = 6' /etc/lidi/lidi-receive.toml || fail "it failed before writing the configuration"
-[ "$(pid_of high lidi-receive)" = "$pid" ] || fail "it failed after restarting lidi-receive"
-high umount /etc/sysctl.d
-play_ok resumed -e lidi_repair_pct=6
-[ "$(pid_of high lidi-receive)" != "$pid" ] || fail "lidi-receive still runs with the old configuration"
-grep -qF '+ 10 repair' <<<"$(high journalctl --no-pager -u lidi-receive | grep 'RaptorQ block' | tail -n1)" \
-    || fail "lidi-receive does not run with repair 6"
-services_ready
-ok "the next run restarted lidi-receive on the new configuration"
-transfer "after the resumed run"
-second_run_unchanged resumed-second -e lidi_repair_pct=6
-
 step "killed services come back"
 restarted() { # restarted <host> <unit> <old pid>
     active "$1" "$2" && [ "$(pid_of "$1" "$2")" != "$3" ] && [ "$(pid_of "$1" "$2")" != 0 ]
@@ -453,37 +550,6 @@ wait_for 10 bound || fail "lidi-receive is not active 10 s after its address app
 ok "it retried, and was active within 10 s of the address"
 transfer "after the address appeared"
 
-# --- static ARP -------------------------------------------------------------
-
-step "static ARP, with the neighbour unit before lidi-send"
-# A container has no udev, hence no device unit: this copy of the template goes without it.
-ctl sed -i '/lidi_send_neigh_device_unit/d' /work/ansible/roles/lidi_send/templates/lidi-static-neigh.service.j2
-mac=$(high cat /sys/class/net/eth0/address)
-other=02:00:00:00:00:01
-arp() {
-    printf '{"lidi_send_static_arp": true, "lidi_send_interface": "eth0", "lidi_receive_mac": "%s"}' "$1"
-}
-pinned() { # pinned <MAC>: the permanent entry for HIGH on LOW
-    grep -qi "lladdr $1 .*PERMANENT" <<<"$(low ip neigh show "$LINK_HIGH" dev eth0)"
-}
-play_ok arp -e "$(arp "$mac")"
-services_ready
-pinned "$mac" || fail "no permanent entry for HIGH"
-transfer "with static ARP"
-second_run_unchanged arp-second -e "$(arp "$mac")"
-# fail between the new neighbour unit and the new lidi-send unit
-low sh -c 'f=/etc/systemd/system/lidi-send.service; mount --bind $f $f && mount -o remount,ro,bind $f'
-! play arp-interrupted --limit lidi_send -e "$(arp "$other")" || fail "the play succeeded with a read-only unit"
-low grep -q "$other" /etc/systemd/system/lidi-static-neigh.service || fail "it failed too early"
-low umount /etc/systemd/system/lidi-send.service
-play_ok arp-resumed --limit lidi_send -e "$(arp "$other")"
-pinned "$other" || fail "the neighbour unit was not restarted on the new MAC"
-wait_for 15 active low lidi-send || fail "lidi-send is not active on the new MAC"
-play_ok arp-back --limit lidi_send -e "$(arp "$mac")"
-services_ready
-pinned "$mac" || fail "the entry did not change back"
-transfer "with the MAC changed back"
-
 # --- another geometry, unix source, hash, flush -----------------------------
 
 step "another mtu, block and repair, with a unix source, hashes and flush"
@@ -496,9 +562,6 @@ high sh -c 'echo 212992 > /proc/sys/net/core/rmem_max'
 low install -d -o lidi -g lidi /var/lib/lidi/sock
 play_ok geometry -e "$other"
 services_ready
-low sh -c 'for path in /etc/systemd/system/lidi-static-neigh* /etc/lidi/lidi-send-neigh.applied; do
-    [ ! -e "$path" ] || exit 1
-done' || fail "static ARP turned off left files behind"
 [ "$(pid_of high lidi-receive)" != "$pid" ] || fail "lidi-receive was not restarted on the change"
 # What the binary itself derives from these values; 127 blocks of that is the buffer.
 line=$(high journalctl --no-pager -u lidi-receive | grep 'RaptorQ block' | tail -n1)
@@ -553,6 +616,8 @@ else
     transfer "on v3.1 again"
     second_run_unchanged upgrade-second
 fi
+
+side_result || fail "the steps on the second pair of hosts"
 
 step "ansible-lint"
 wait "$lint" || { cat "$TMP/lint.log"; fail "ansible-lint"; }

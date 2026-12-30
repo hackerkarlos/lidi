@@ -1,0 +1,61 @@
+---
+# Both sides must use the same MTU, block size, repair percentage and UDP port.
+# This can be checked only where the inventory holds both of them. It runs after
+# each side's own checks; with --limit those have not seen the other side.
+
+# A port that is no whole number must not be rounded into one that matches.
+- name: Check the ports to compare
+  tags: [validate]
+  run_once: true
+  ansible.builtin.assert:
+    that:
+      - lidi_common_address is match('^[A-Za-z0-9_.-]+:[0-9]{1,5}\Z')
+      - lidi_common_address.split(':') | last | int >= 1
+      - lidi_common_address.split(':') | last | int <= 65535
+    fail_msg: >-
+      {{ item.0 }}: {{ item.1 }} must end in a port from 1 to 65535
+      (got "{{ lidi_common_address }}").
+    quiet: true
+  vars:
+    lidi_common_address: "{{ hostvars[item.0][item.1] | default('') | string }}"
+  loop: >-
+    {{ (groups['lidi_send'] | default([]) | product(['lidi_send_to']) | list)
+    + (groups['lidi_receive'] | default([]) | product(['lidi_receive_from']) | list) }}
+  when: >-
+    groups['lidi_send'] | default([]) | length > 0
+    and groups['lidi_receive'] | default([]) | length > 0
+
+- name: Compare the two sides
+  tags: [validate]
+  run_once: true
+  ansible.builtin.assert:
+    that: >-
+      lidi_common_link_send == lidi_common_link_receive
+    fail_msg: >-
+      LOW and HIGH differ: {{ item.0 }} has {{ lidi_common_link_send }},
+      {{ item.1 }} has {{ lidi_common_link_receive }}. lidi_mtu, lidi_block_bytes,
+      lidi_repair_pct and the port of lidi_send_to and lidi_receive_from must be
+      the same.
+    quiet: true
+  vars:
+    lidi_common_link_send: >-
+      mtu={{ hostvars[item.0].lidi_mtu }} block={{ hostvars[item.0].lidi_block_bytes }}
+      repair={{ hostvars[item.0].lidi_repair_pct }}
+      port={{ hostvars[item.0].lidi_send_to.split(':') | last | int }}
+    lidi_common_link_receive: >-
+      mtu={{ hostvars[item.1].lidi_mtu }} block={{ hostvars[item.1].lidi_block_bytes }}
+      repair={{ hostvars[item.1].lidi_repair_pct }}
+      port={{ hostvars[item.1].lidi_receive_from.split(':') | last | int }}
+  loop: "{{ groups['lidi_send'] | default([]) | product(groups['lidi_receive'] | default([])) | list }}"
+
+- name: Show the values the other side must have
+  tags: [validate]
+  ansible.builtin.debug:
+    msg: >-
+      The other side is not in this inventory. Check that it has the same
+      mtu={{ lidi_mtu }} block={{ lidi_block_bytes }} repair={{ lidi_repair_pct }}
+      port={{ ((lidi_send_to if 'lidi_send' in group_names else lidi_receive_from)
+      | default('') | string).split(':') | last | int }}
+  when: >-
+    groups['lidi_send'] | default([]) | length == 0
+    or groups['lidi_receive'] | default([]) | length == 0

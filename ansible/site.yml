@@ -29,6 +29,10 @@
         name: lidi_receive
         tasks_from: validate
       when: "'lidi_receive' in group_names"
+    - name: Compare the two sides
+      ansible.builtin.import_role:
+        name: lidi_common
+        tasks_from: compare
 
 - name: Install lidi (sender side)
   hosts: lidi_send

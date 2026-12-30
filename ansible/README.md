@@ -17,7 +17,9 @@ For each host:
 - A non-login `lidi` system user, which runs the service, and its home
   `/var/lib/lidi/`.
 - Source mode: a second non-login user, `lidi-build`, with its own home
-  `/var/lib/lidi-build/`, where rustup, the clone and the build live. The
+  `/var/lib/lidi-build/`, where rustup, the clone (`src/lidi`) and the build
+  live. These are fixed, not settings: `lidi_build_user`, `lidi_build_group`,
+  `lidi_build_home` and `lidi_source_dir` in an inventory stop the play. The
   service user cannot write there, so a compromised service cannot plant what
   root installs next.
 - `/usr/local/bin/lidi-send` or `/usr/local/bin/lidi-receive`.
@@ -131,15 +133,12 @@ runs yourself.
 | Variable                   | Default | Notes |
 |----------------------------|---------|-------|
 | `lidi_user` / `lidi_group` | `lidi`  | service identity |
-| `lidi_home`                | `/var/lib/lidi` | home directory |
+| `lidi_home`                | `/var/lib/lidi` | home directory; apart from `/var/lib/lidi-build`, not above or below it |
 | `lidi_install_prefix`      | `/usr/local/bin` | binary install directory |
 | `lidi_config_dir`          | `/etc/lidi` | configuration directory |
 | `lidi_install_method`      | `source` | `source` or `binary` |
 | `lidi_source_repo`         | `https://github.com/hackerkarlos/lidi.git` | git URL |
 | `lidi_source_version`      | none, required in source mode | full 40-hex commit; branches, tags and short SHAs are rejected |
-| `lidi_build_user` / `lidi_build_group` | `lidi-build` | source mode: who builds; not `lidi_user` or root |
-| `lidi_build_home`          | `/var/lib/lidi-build` | source mode: outside `lidi_home` |
-| `lidi_source_dir`          | `<lidi_build_home>/src/lidi` | checkout on the target, inside `lidi_build_home` |
 | `lidi_force_rebuild`       | `false` | `cargo clean` before building |
 | `lidi_rust_channel`        | `1.97`  | toolchain; lidi 3.1 needs 1.96+ |
 | `lidi_build_packages_debian` / `_redhat` | see `roles/lidi_common/defaults` | source mode |
@@ -182,6 +181,9 @@ With both sources set, both lead to the receiver's one destination.
 | `lidi_receive_apply_sysctl`      | no (`true`) | manage `net.core.rmem_max`, see "Kernel buffer" |
 
 Ports are 1 to 65535 (`lidi_send_to_bind` also takes 0, any port).
+
+**Paths.** Write socket paths and `lidi_home` plainly: absolute, with no
+empty, `.` or `..` part and no trailing slash.
 
 **Unix sockets.** The unit may write to the socket's directory, so give it one
 of its own, such as `/run/lidi/`: `/`, `lidi_home` and system directories are
@@ -278,7 +280,7 @@ nothing gets through.
 2. In the inventory, delete the removed variables, set `lidi_source_version`
    (or the binary paths and SHA-256s), and check `lidi_repair_pct` and
    `lidi_block_bytes` if you had set them. Delete a `lidi_source_repo` that
-   points at upstream.
+   points at upstream, and any `lidi_source_dir`.
 3. Run the playbook on both sides. The units keep their names and are
    restarted on the new binaries; the old command-line settings are gone.
 4. Send a test file and compare its SHA-256 on both sides.
@@ -434,7 +436,7 @@ echo "hello-$(date -u +%FT%TZ)" | nc -N <sender_host> 5000
 
 ## Testing the playbook
 
-`ansible/tests/run.sh` runs the playbook against two Debian 12 systemd
+`ansible/tests/run.sh` runs the playbook against pairs of Debian 12 systemd
 containers: install, transfers, restarts, rejected settings, and the rollback
 to 2.1.1 and back. It needs Docker on Linux; see the top of the script.
 
@@ -449,8 +451,8 @@ ansible/
 ├── tests/                        ← run.sh, its images and inventory
 └── roles/
     ├── lidi_common/              ← checks, user, build or copy, configuration
-    │   ├── defaults/main.yml
-    │   ├── tasks/{main,validate,build_from_source,install_artifact}.yml
+    │   ├── defaults/, vars/
+    │   ├── tasks/{main,validate,compare,apply,build_from_source,install_artifact}.yml
     │   └── templates/lidi.toml.j2
     ├── lidi_send/                ← sender unit, static ARP
     │   ├── defaults/, vars/, handlers/
