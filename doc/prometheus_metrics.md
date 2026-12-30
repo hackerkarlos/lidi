@@ -17,8 +17,7 @@ Both `lidi-send` and `lidi-receive` expose Prometheus metrics via HTTP endpoints
 # Enable Prometheus on non-default port
 prometheus_listen = "127.0.0.1:9000"
 
-# Disable Prometheus entirely
-prometheus_listen = "disabled"  # or omit the setting
+# Disable Prometheus entirely: omit the setting. No value switches it off.
 ```
 
 ---

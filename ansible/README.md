@@ -185,7 +185,7 @@ With both sources set, both lead to the receiver's one destination.
 | `lidi_receive_dispatch_queue_size` | no (`128`) | decoded blocks not yet dispatched, above 0 |
 | `lidi_receive_clients_queue_size` | no (`256`) | transfers that may wait for one of the `lidi_max_clients` slots, above 0 |
 | `lidi_receive_reset_timeout`     | no (lidi: 2) | seconds without packets before the decoder state is reset |
-| `lidi_receive_hash`              | no (`false`) | verify the sender's hash |
+| `lidi_receive_hash`              | no (`false`) | log a hash of each transfer, to compare with the sender's log; it verifies nothing |
 | `lidi_receive_flush`             | no (`false`) | pass data on without waiting |
 | `lidi_receive_apply_sysctl`      | no (`true`) | manage `net.core.rmem_max`, see "Kernel buffer" |
 
