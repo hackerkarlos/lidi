@@ -504,9 +504,18 @@ step "net.core.rmem_max before the first start of lidi-receive"
 high grep -qx "net.core.rmem_max = $DEFAULT_RMEM" /etc/sysctl.d/60-lidi.conf || fail "sysctl drop-in"
 [ "$(high grep -c '^[a-z]' /etc/sysctl.d/60-lidi.conf)" -eq 1 ] || fail "the drop-in sets more than rmem_max"
 high journalctl --no-pager -u lidi-receive >"$TMP/receive.log"
-grep -qF "UDP socket receive buffer size set to $((2 * DEFAULT_RMEM))" "$TMP/receive.log" \
-    || fail "lidi-receive did not ask for $DEFAULT_RMEM bytes"
-! grep -q 'recv buffer may be too small' "$TMP/receive.log" || fail "recv buffer may be too small"
+# The socket is capped by the real value of the Docker VM, which a container cannot change.
+# The controller has no stand-in over it. Below the request, lidi-receive warns, and names
+# what it asked for.
+vm_rmem=$(ctl cat /proc/sys/net/core/rmem_max)
+if [ "$vm_rmem" -ge "$DEFAULT_RMEM" ]; then
+    grep -qF "UDP socket receive buffer size set to $((2 * DEFAULT_RMEM))" "$TMP/receive.log" \
+        || fail "lidi-receive did not ask for $DEFAULT_RMEM bytes"
+    ! grep -q 'recv buffer may be too small' "$TMP/receive.log" || fail "recv buffer may be too small"
+else
+    grep -qF "recv buffer may be too small ($((2 * vm_rmem)) < $DEFAULT_RMEM)" "$TMP/receive.log" \
+        || fail "lidi-receive did not ask for $DEFAULT_RMEM bytes"
+fi
 ok "rmem_max was $DEFAULT_RMEM at the first start"
 
 step "transfer"
