@@ -258,7 +258,7 @@ where
     malformed: std::sync::Mutex<throttle::Throttle>,
     // The same for the reblock workers.
     other_block_size: std::sync::Mutex<throttle::Throttle>,
-    sessions: trust::Sessions,
+    proved: trust::Proved,
     // Batches drained below are sent back here for the udp worker to reuse, mirroring
     // lidi-send's block_recycler.
     #[cfg(feature = "receive-mmsg")]
@@ -440,7 +440,7 @@ where
             raptorq,
             malformed: std::sync::Mutex::default(),
             other_block_size: std::sync::Mutex::default(),
-            sessions: trust::Sessions::default(),
+            proved: trust::Proved::default(),
             #[cfg(feature = "receive-mmsg")]
             packet_vec_recycler,
             to_dispatch,

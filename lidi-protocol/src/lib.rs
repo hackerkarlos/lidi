@@ -105,20 +105,6 @@ const PACKET_HEADER_SIZE: u16 = 20 + 8;
 const RAPTORQ_ALIGNMENT: u16 = 8;
 const RAPTORQ_HEADER_SIZE: u16 = 4;
 
-/// What the symbol id of a packet shows about its sender's block size: see
-/// [`RaptorQ::evidence`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Evidence {
-    /// Nothing by itself.
-    None,
-    /// The last source symbol of a block of this size.
-    LastSource,
-    /// The first repair symbol of a block of this size.
-    FirstRepair,
-    /// The block has another size.
-    OtherBlockSize,
-}
-
 /// `RaptorQ` fountain-code parameters derived from the MTU, block size and repair percentage.
 ///
 /// A single instance is shared by all workers to encode (sender side) and decode (receiver side)
@@ -267,29 +253,30 @@ impl RaptorQ {
             .contains(&packet.payload_id().encoding_symbol_id())
     }
 
-    /// What `packet` shows about the block size of its sender.
+    /// Whether `packets`, all of one block, prove that their sender has this block size.
     ///
     /// With `K` source symbols of `S` bytes in a block, a sender numbers its packets 0 to
-    /// `K - 1` and then from `K + S` on (see [`RaptorQ::is_from_other_block_size`]). Together,
-    /// [`Evidence::LastSource`] (`K - 1`) and [`Evidence::FirstRepair`] (`K + S`) prove that it
-    /// has this `K`, for as long as no [`Evidence::OtherBlockSize`] came:
+    /// `K - 1` and then from `K + S` on (see [`RaptorQ::is_from_other_block_size`]). Packets
+    /// `K - 1` and `K + S` prove that it has this `K` if there is none from another block size:
     /// - with more source symbols, up to `K + S`, there is no symbol `K + S`: the source ends
     ///   before it, and the repair starts after it;
     /// - with fewer, down to `K - S`, there is no symbol `K - 1`, for the same reasons;
     /// - with a difference of more than `S` symbols both can exist, but then so do all `S`
-    ///   symbols in between, each of which is [`Evidence::OtherBlockSize`].
+    ///   symbols in between, each of which is from another block size. Only the loss of all of
+    ///   them makes this wrong.
     #[must_use]
-    pub fn evidence(&self, packet: &raptorq::EncodingPacket) -> Evidence {
-        let id = packet.payload_id().encoding_symbol_id();
-        if self.is_from_other_block_size(packet) {
-            Evidence::OtherBlockSize
-        } else if id + 1 == self.symbol_count {
-            Evidence::LastSource
-        } else if id == self.symbol_count + u32::from(self.config.symbol_size()) {
-            Evidence::FirstRepair
-        } else {
-            Evidence::None
+    pub fn proves_block_size(&self, packets: &[raptorq::EncodingPacket]) -> bool {
+        let first_repair = self.symbol_count + u32::from(self.config.symbol_size());
+        let (mut has_last_source, mut has_first_repair) = (false, false);
+        for packet in packets {
+            if self.is_from_other_block_size(packet) {
+                return false;
+            }
+            let id = packet.payload_id().encoding_symbol_id();
+            has_last_source |= id + 1 == self.symbol_count;
+            has_first_repair |= id == first_repair;
         }
+        has_last_source && has_first_repair
     }
 
     /// Attempts to reconstruct the source data of block `block_id` from the received `packets`.
@@ -884,7 +871,7 @@ mod tests {
 
     // Symbols of 8 bytes, so that the block sizes can differ by more symbols than that.
     #[test]
-    fn both_proofs_without_a_foreign_id_come_only_from_the_same_block_size() {
+    fn only_the_same_block_size_is_proved() {
         const SYMBOL: u32 = 8;
         let new = |symbols, repair| {
             RaptorQ::new(42, symbols * SYMBOL, repair).unwrap_or_else(|e| panic!("{e}"))
@@ -896,25 +883,33 @@ mod tests {
                 let packets = tx.encode(0, &vec![0; tx.block_size() as usize]);
                 for rx_symbols in 1..=30 {
                     let rx = new(rx_symbols, 0);
-                    let count = |evidence| {
-                        packets
-                            .iter()
-                            .filter(|packet| rx.evidence(packet) == evidence)
-                            .count()
-                    };
-                    let both = 0 < count(Evidence::LastSource) && 0 < count(Evidence::FirstRepair);
-                    let foreign = count(Evidence::OtherBlockSize);
-                    if tx_symbols == rx_symbols {
-                        assert!(both && foreign == 0, "{tx_symbols}, repair {repair}");
-                    } else if both {
-                        // Only then: and every one of the symbols in between shows it.
+                    let same = tx_symbols == rx_symbols;
+                    assert_eq!(rx.proves_block_size(&packets), same);
+
+                    // Without every packet that shows the difference.
+                    let (foreign, hidden): (Vec<_>, Vec<_>) = packets
+                        .iter()
+                        .cloned()
+                        .partition(|packet| rx.is_from_other_block_size(packet));
+                    if !same && rx.proves_block_size(&hidden) {
                         assert!(tx_symbols.abs_diff(rx_symbols) > SYMBOL);
-                        assert_eq!(foreign, SYMBOL as usize);
+                        assert_eq!(foreign.len(), SYMBOL as usize);
                         far_apart += 1;
                     }
                 }
             }
         }
         assert!(0 < far_apart);
+    }
+
+    #[test]
+    fn a_block_without_one_of_the_two_packets_proves_nothing() {
+        let raptorq = raptorq(BLOCK);
+        let packets = packets_of(&raptorq, b"data");
+        // The source packets are 0 to 12.
+        assert!(raptorq.proves_block_size(&without(packets.clone(), 3)));
+        assert!(!raptorq.proves_block_size(&without(packets.clone(), 12)));
+        assert!(!raptorq.proves_block_size(&without(packets, 13)));
+        assert!(!raptorq.proves_block_size(&[]));
     }
 }

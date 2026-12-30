@@ -3,8 +3,8 @@
 //!
 //! Blocks do not say how they were encoded, and one of another block size can decode to wrong
 //! data. The numbering of its packets shows the difference, but those packets can be lost: so
-//! nothing is delivered before packets have arrived that show the block size to be the same.
-//! See [`protocol::RaptorQ::evidence`].
+//! nothing is delivered before one block has proved the block size to be the same. See
+//! [`protocol::RaptorQ::proves_block_size`].
 
 use crate::{ClientLifecycle, dispatch};
 use lidi_protocol as protocol;
@@ -14,43 +14,18 @@ use std::mem;
 /// it: the loss of one of two packets is what prevents it.
 const MAX_HELD: usize = 16;
 
-/// What is known about a session.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Trust {
-    /// Its sender uses this receiver's block size.
-    Proved,
-    /// It uses another one. This is final.
-    Refused,
-}
-
-/// What the workers of all ports have found out about sessions. One without an entry has shown
-/// nothing yet.
+/// The sessions whose sender was proved, on any port, to use this receiver's block size.
 #[derive(Default)]
-pub struct Sessions(dashmap::DashMap<protocol::SessionId, Trust>);
+pub struct Proved(dashmap::DashSet<protocol::SessionId>);
 
-impl Sessions {
-    fn get(&self, id: protocol::SessionId) -> Option<Trust> {
-        self.0.get(&id).map(|trust| *trust)
-    }
-
-    /// A block of session `id` has shown this receiver's block size.
-    pub fn prove(&self, id: protocol::SessionId) {
-        // Never over a refusal.
-        self.0.entry(id).or_insert(Trust::Proved);
-    }
-
-    /// A packet of session `id` has shown another block size.
-    pub fn refuse(&self, id: protocol::SessionId) {
-        if self.0.insert(id, Trust::Refused) != Some(Trust::Refused) {
-            log::error!(
-                "session {id:x} uses another block size or mtu: nothing of it is delivered any more, until lidi-send is restarted with the values of lidi-receive"
-            );
-        }
+impl Proved {
+    pub fn insert(&self, id: protocol::SessionId) {
+        self.0.insert(id);
     }
 
     /// Forgets the sessions before `id`, whose numbers can come again.
     pub fn keep_only(&self, id: protocol::SessionId) {
-        self.0.retain(|&other, _| other == id);
+        self.0.retain(|&other| other == id);
     }
 }
 
@@ -72,25 +47,18 @@ impl Gate {
     where
         Lifecycle: ClientLifecycle,
     {
-        match receiver.sessions.get(id) {
-            Some(Trust::Proved) => {
-                self.release(receiver)?;
-                receiver.to_dispatch.send(message)?;
+        if receiver.proved.0.contains(&id) {
+            self.release(receiver)?;
+            receiver.to_dispatch.send(message)?;
+        } else {
+            if self.held.len() >= MAX_HELD {
+                self.lose(
+                    receiver,
+                    id,
+                    "too many came before the block size was proved",
+                )?;
             }
-            Some(Trust::Refused) => {
-                self.held.push(message);
-                self.lose(receiver, id, "it has another block size")?;
-            }
-            None => {
-                if self.held.len() >= MAX_HELD {
-                    self.lose(
-                        receiver,
-                        id,
-                        "too many came before the block size was proved",
-                    )?;
-                }
-                self.held.push(message);
-            }
+            self.held.push(message);
         }
         Ok(())
     }
@@ -104,7 +72,7 @@ impl Gate {
     where
         Lifecycle: ClientLifecycle,
     {
-        if receiver.sessions.get(id) == Some(Trust::Proved) {
+        if receiver.proved.0.contains(&id) {
             return self.release(receiver);
         }
         self.lose(receiver, id, "no block proved the block size")
@@ -123,7 +91,8 @@ impl Gate {
         Ok(())
     }
 
-    fn lose<Lifecycle>(
+    /// Gives up what is held. That is nothing once a message was sent of a proved session.
+    pub fn lose<Lifecycle>(
         &mut self,
         receiver: &crate::Receiver<Lifecycle>,
         id: protocol::SessionId,

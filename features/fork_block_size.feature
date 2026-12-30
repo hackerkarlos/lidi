@@ -38,3 +38,16 @@ Feature: Nothing is delivered before the block size of the sender is proved
     When a client sends 10 kB over that link
     Then the consumer gets nothing
     And lidi_receive_blocks_lost is at least 2
+
+  # A packet that no sender with this block size sends: a stray or forged one.
+  Scenario Outline: One foreign packet <when> does not stop later transfers
+    Given a receiver with blocks of 20000 bytes behind a link that loses packet 12 of the first <lossy> blocks
+    And a sender with blocks of 20000 bytes
+    When <sent> kB are sent and the link goes idle
+    And a foreign packet of the running session reaches the receiver
+    Then the next transfer over that link arrives complete
+
+    Examples:
+      | when                    | lossy | sent |
+      | after the proof         | 0     | 100  |
+      | before there is a proof | 1     | 0    |

@@ -21,10 +21,15 @@ Thank you for helping us keep this project secure!
 
 The UDP packets between `lidi-send` and `lidi-receive` are not authenticated. `lidi-receive`
 drops datagrams of a wrong size, but anyone who can send correctly sized UDP packets to it can
-start a new session and abort the running transfers. One such packet carrying the running
-session's id and a packet number that no correct sender uses does more: it looks like a sender
-with another block size, so nothing of that session is delivered any more until `lidi-send` is
-restarted. The diode link must therefore carry nothing else.
+start a new session and abort the running transfers. So can one such packet carrying the
+running session's id and a packet number that no correct sender uses: its block is rejected,
+which aborts the running transfers, but not later ones. The diode link must therefore carry
+nothing else.
+
+The source ports of `lidi-send` are for trusted producers only. Anyone who can reach them can
+hold all transfer slots (`max_clients`) with connections that send nothing, which have no time
+limit. On a TLS port, clients that never answer the handshake delay every other producer: they
+are taken one after the other, for up to 5 seconds each.
 
 `mtu` and `block` must be the same on both sides. Blocks carry no checksum and do not say how
 they were encoded, but the numbering of their packets depends on the block size. With K source
@@ -35,13 +40,13 @@ They are lost, and counted in `lidi_receive_blocks_lost`, when the link goes idl
 `reset_timeout`, the session changes or more than 16 came without that proof. So a short
 transfer on a new session can fail although it could have been decoded, if every one of its
 blocks loses one of those two packets. A packet numbered between K and K+S comes from another
-block size: `lidi-receive` logs an error, and delivers nothing more of that session, whatever it
-showed before.
+block size: `lidi-receive` logs an error and does not deliver its block, nor, before the proof,
+the blocks it holds.
 
 One case remains in which this proof can be wrong. If the two sides' blocks differ by more than S
 packets (S is 1464 at MTU 1500, so by more than about 2.1 MB; 80 MB at MTU 9000), a sender's own
-packets can carry both numbers. It then also sends all S numbers in between, so wrong data needs
-the loss of at least S packets in a row in the same block, and of a source packet besides. Keep
+packets can carry both numbers. The same block then also has all S numbers in between, so wrong
+data needs a block that lost all of these, S packets in a row, and a source packet besides. Keep
 `block` below 2 MB, or check that it is the same on both sides. The `hash` option does not
 prevent delivery, it only logs a value to compare with the sender's.
 

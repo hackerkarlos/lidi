@@ -65,7 +65,7 @@
 
 **Behaviour:** If the number of packets received for a block reaches `min_nb_packets` (= `symbol_count + 2`), the RaptorQ decoder attempts reconstruction. On failure the block is lost and `lidi_receive_blocks_decode_failed` is incremented.
 
-**Proof of the block size:** `lidi-receive` delivers the blocks of a session only once one of them, on any port, has shown the last source packet and the first repair packet of its own block size; a heartbeat block does too. Until then up to 16 decoded blocks per port are held, and then delivered in order. They are lost (`lidi_receive_blocks_lost`) when that does not happen before `reset_timeout`, a new session or the 17th block. A packet that no sender with this block size sends ends the delivery of its session for good. See "Known limits" in `SECURITY.md`.
+**Proof of the block size:** `lidi-receive` delivers the blocks of a session only once one of them, on any port, has shown the last source packet and the first repair packet of its own block size; a heartbeat block does too. Until then up to 16 decoded blocks per port are held, and then delivered in order. They are lost (`lidi_receive_blocks_lost`) when that does not happen before `reset_timeout`, a new session or the 17th block. A block with a packet that no sender with this block size sends is lost, and before the proof so are the blocks held. See "Known limits" in `SECURITY.md`.
 
 ---
 

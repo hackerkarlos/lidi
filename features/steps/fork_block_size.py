@@ -4,28 +4,40 @@
          --TCP 6000--> RawSink
 """
 
+import socket
 import time
 
 from behave import given, then, when
 
 from features.steps.fork_block_loss import numbered_records, read_counter, read_log, wait_until
 from features.steps.fork_malformed import (
+    DATAGRAM_SIZE,
     RESET_TIMEOUT,
     SETTLE_TIMEOUT,
     assert_running,
     send_paced,
     setup,
 )
-from features.steps.fork_udp_dropper import UdpDropper
+from features.steps.fork_udp_dropper import HEADER, UdpDropper
 from features.steps.lidi import start_lidi_send
 
 REPAIR = 30
+FOREIGN_SYMBOL = 13  # the first number after the source packets of blocks of 20000 bytes
+
+
+class Link(UdpDropper):
+    """Remembers the session that lidi-send uses."""
+    session = None
+
+    def _handle(self, datagram):
+        self.session, _, _ = HEADER.unpack_from(datagram)
+        super()._handle(datagram)
 
 
 def start_receiver(context, block_size, lose):
     # Any value here makes the receiver listen on 6000, behind the dropper.
     context.network_drop = 'UdpDropper'
-    context.dropper = UdpDropper(5000, 6000, lose)
+    context.dropper = Link(5000, 6000, lose)
     context.dropper.start()
     context.add_cleanup(context.dropper.stop)
     # Only the first heartbeat: the blocks of the transfer are the next ones.
@@ -91,3 +103,33 @@ def step_lost(context, count):
 @then('no block is counted as lost on that link')
 def step_none_lost(context):
     assert read_counter(9002, 'lidi_receive_blocks_lost') == 0
+
+
+@when('{size:d} kB are sent and the link goes idle')
+def step_send_and_idle(context, size):
+    context.arrived = 0
+    if size:
+        send_paced(context, numbered_records('before', size * 1000))
+        assert wait_until(lambda: context.sink.results, SETTLE_TIMEOUT)
+        context.arrived = 1
+    time.sleep(RESET_TIMEOUT + 1)
+
+
+@when('a foreign packet of the running session reaches the receiver')
+def step_foreign(context):
+    foreign = HEADER.pack(context.dropper.session, 0, FOREIGN_SYMBOL.to_bytes(3, 'big'))
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as link:
+        link.sendto(foreign.ljust(DATAGRAM_SIZE, b'\0'), ('127.0.0.1', 6000))
+
+    def lost():
+        return read_counter(9002, 'lidi_receive_blocks_decode_failed') == 1
+    assert wait_until(lost, SETTLE_TIMEOUT), read_log(context, 'lidi_receive.log')
+
+
+@then('the next transfer over that link arrives complete')
+def step_next(context):
+    data = numbered_records('after', 100_000)
+    send_paced(context, data)
+    assert wait_until(lambda: len(context.sink.results) > context.arrived, SETTLE_TIMEOUT), (
+        read_log(context, 'lidi_receive.log'))
+    assert context.sink.results[context.arrived:] == [(data, 'eof')]

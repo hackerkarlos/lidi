@@ -9,36 +9,7 @@ pub const WINDOW_WIDTH: u8 = u8::MAX / 2;
 
 struct Block {
     ignore: bool,
-    // Whether the packets that together prove the block size have come.
-    last_source: bool,
-    first_repair: bool,
     packets: Vec<raptorq::EncodingPacket>,
-}
-
-// Notes what `packet` shows about the block size of the sender. That it is another one counts for
-// the whole session, whatever becomes of the packet.
-fn note_evidence<Lifecycle>(
-    receiver: &crate::Receiver<Lifecycle>,
-    session_id: protocol::SessionId,
-    packet: &raptorq::EncodingPacket,
-    block: &mut Block,
-) where
-    Lifecycle: ClientLifecycle,
-{
-    match receiver.raptorq.evidence(packet) {
-        protocol::Evidence::None => return,
-        protocol::Evidence::OtherBlockSize => {
-            receiver.sessions.refuse(session_id);
-            return;
-        }
-        // This packet is about to be discarded, and its number may be that of another block.
-        _ if block.ignore => return,
-        protocol::Evidence::LastSource => block.last_source = true,
-        protocol::Evidence::FirstRepair => block.first_repair = true,
-    }
-    if block.last_source && block.first_repair {
-        receiver.sessions.prove(session_id);
-    }
 }
 
 fn report_other_block_size<Lifecycle>(
@@ -67,8 +38,6 @@ where
     Lifecycle: ClientLifecycle,
 {
     blocks[id as usize].ignore = true;
-    blocks[id as usize].last_source = false;
-    blocks[id as usize].first_repair = false;
 
     let capacity = blocks[id as usize].packets.capacity();
     let replacement = packet_vec_pool
@@ -84,15 +53,21 @@ where
     #[allow(clippy::cast_precision_loss)]
     metrics::histogram!("lidi_receive_decode_with_n_packets").record(packets.len() as f64);
 
+    if receiver.raptorq.proves_block_size(&packets) {
+        receiver.proved.insert(session_id);
+    }
+
     // `decode` empties `packets` without giving up its allocation, so it can be pushed back
     // onto the pool below for the next block to reuse.
     let decoded = receiver.raptorq.decode(id, &mut packets);
     packet_vec_pool.push(packets);
 
+    let mut other_block_size = false;
     let decoded = match decoded {
         Ok(decoded) => decoded,
         Err(e) => {
             report_other_block_size(receiver, id, &e);
+            other_block_size = true;
             None
         }
     };
@@ -117,6 +92,11 @@ where
                 session_id,
                 dispatch::Message::LostBlock(session_id),
             )?;
+
+            // What is still held can come from the same sender.
+            if other_block_size {
+                gate.lose(receiver, session_id, "the block size differs")?;
+            }
         }
         Some(block) => {
             #[cfg(feature = "prometheus")]
@@ -196,8 +176,6 @@ where
 fn start_new_window(blocks: &mut [Block], first_packet: &raptorq::EncodingPacket) -> u8 {
     for block in &mut *blocks {
         block.ignore = true;
-        block.last_source = false;
-        block.first_repair = false;
         block.packets.clear();
     }
 
@@ -236,8 +214,6 @@ where
 
     let mut blocks: [_; u8::MAX as usize + 1] = array::from_fn(|_| Block {
         ignore: true,
-        last_source: false,
-        first_repair: false,
         packets: Vec::with_capacity(nb_packets),
     });
 
@@ -318,8 +294,6 @@ where
                 fast_track = true;
                 blocks[id as usize].ignore = false;
             }
-
-            note_evidence(receiver, session_id, &packet, &mut blocks[id as usize]);
 
             if blocks[id as usize].ignore {
                 #[cfg(feature = "prometheus")]
@@ -421,7 +395,7 @@ mod tests {
         symbols: u32,
         repair: u8,
         id: u8,
-        lost: impl Fn(u32) -> bool,
+        mut lost: impl FnMut(u32) -> bool,
     ) -> (Vec<raptorq::EncodingPacket>, Vec<u8>) {
         let raptorq = raptorq(symbols, repair);
         let payload = (0..size.min(symbols * SYMBOL - HEADER))
@@ -454,7 +428,7 @@ mod tests {
         symbols: u32,
         repair: u8,
         id: u8,
-        lost: impl Fn(u32) -> bool,
+        lost: impl FnMut(u32) -> bool,
     ) -> (Vec<raptorq::EncodingPacket>, Vec<u8>) {
         sized_block(10_000, symbols, repair, id, lost)
     }
@@ -516,6 +490,17 @@ mod tests {
         let mut got = got(receiver);
         assert_eq!(got.remove(0), Got::Session(SESSION));
         got
+    }
+
+    /// Numbers below the given one, the same in every run (xorshift).
+    fn random() -> impl FnMut(u64) -> u64 {
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        move |below| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        }
     }
 
     const fn none(_: u32) -> bool {
@@ -599,24 +584,70 @@ mod tests {
         }
     }
 
+    /// A packet that no sender with blocks of `k` symbols sends for block `id`.
+    fn foreign_packet(k: u32, id: u8) -> raptorq::EncodingPacket {
+        raptorq::EncodingPacket::new(raptorq::PayloadId::new(id, k), vec![0; SYMBOL as usize])
+    }
+
     #[test]
-    fn a_symbol_of_another_block_size_ends_the_trust_in_a_session() {
+    fn a_foreign_packet_in_a_proved_session_costs_its_own_block_only() {
         let k = 13;
-        let receiver = receiver(k);
-        let (clean, a) = block(k, 30, 0, none);
-        let (mut strange, _) = block(k, 30, 1, none);
-        // For a block already handled: it shows the difference all the same.
-        let id = raptorq::PayloadId::new(0, k);
-        strange.push(raptorq::EncodingPacket::new(id, vec![0; SYMBOL as usize]));
-        let (later, _) = block(k, 30, 2, none);
+        let (clean, payload_0) = block(k, 30, 0, none);
+        // For a block already handled: it is discarded, and shows nothing.
+        let (mut next, payload_1) = block(k, 30, 1, none);
+        next.push(foreign_packet(k, 0));
+        let (mut hit, _) = block(k, 30, 2, none);
+        hit.insert(0, foreign_packet(k, 2));
+        let (lossy, payload_3) = block(k, 30, 3, |s| s == k - 1);
         assert_eq!(
-            run(&receiver, vec![clean, strange, later], false),
+            run(&receiver(k), vec![clean, next, hit, lossy], false),
             [
-                Got::Payload(SESSION, a),
+                Got::Payload(SESSION, payload_0),
+                Got::Payload(SESSION, payload_1),
                 Got::Lost(SESSION),
-                Got::Lost(SESSION)
+                Got::Payload(SESSION, payload_3)
             ]
         );
+    }
+
+    #[test]
+    fn a_foreign_packet_in_an_unproved_session_costs_the_blocks_held_so_far() {
+        let k = 13;
+        let (held, _) = block(k, 30, 0, |s| s == k - 1);
+        // It would prove the block size without the foreign packet, which comes last.
+        let (mut hit, _) = block(k, 30, 1, none);
+        hit.truncate(k as usize + 1);
+        hit.push(foreign_packet(k, 1));
+        let (lossy, payload_2) = block(k, 30, 2, |s| s == k - 1);
+        let (clean, payload_3) = block(k, 30, 3, none);
+        assert_eq!(
+            run(&receiver(k), vec![held, hit, lossy, clean], false),
+            [
+                Got::Lost(SESSION),
+                Got::Payload(SESSION, payload_2),
+                Got::Payload(SESSION, payload_3)
+            ]
+        );
+    }
+
+    /// Longer runs of senders with another block size, some packets of which show it.
+    #[test]
+    fn another_block_size_is_never_delivered_in_a_long_run() {
+        let mut random = random();
+        for (k, t) in [(13, 14), (14, 13), (13, 26), (26, 13), (2, 1), (1, 2)] {
+            let blocks = (0..200)
+                .map(|id| {
+                    let kept = 60 + random(40);
+                    block(t, 60, id, |_| random(100) >= kept).0
+                })
+                .collect();
+            let got = run(&receiver(k), blocks, true);
+            assert!(got.contains(&Got::Lost(SESSION)), "K {k}, sender {t}");
+            assert!(
+                got.iter().all(|got| *got == Got::Lost(SESSION)),
+                "delivered: K {k}, sender {t}"
+            );
+        }
     }
 
     #[test]
@@ -691,14 +722,7 @@ mod tests {
     /// difference: never wrong data, and with the same size and one clean block all of it.
     #[test]
     fn no_pair_of_block_sizes_gives_wrong_data() {
-        // xorshift, so that a failure can be repeated.
-        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
-        let mut random = move |below: u64| {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state % below
-        };
+        let mut random = random();
         let mut delivered = 0;
         for k in 1..=24 {
             for t in 1..=24 {
