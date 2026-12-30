@@ -93,6 +93,7 @@ where
             Message::NewSession(new_session_id) => {
                 if new_session_id != session_id {
                     session_id = new_session_id;
+                    receiver.sessions.keep_only(session_id);
 
                     log::info!("new session is {new_session_id:x}");
 

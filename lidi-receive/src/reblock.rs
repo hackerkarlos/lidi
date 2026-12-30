@@ -1,7 +1,7 @@
 //! Worker for grouping packets according to their block numbers to handle potential UDP packets
 //! reordering
 
-use crate::{ClientLifecycle, dispatch, throttle::Throttle};
+use crate::{ClientLifecycle, dispatch, throttle::Throttle, trust};
 use lidi_protocol as protocol;
 use std::{array, mem};
 
@@ -9,7 +9,36 @@ pub const WINDOW_WIDTH: u8 = u8::MAX / 2;
 
 struct Block {
     ignore: bool,
+    // Whether the packets that together prove the block size have come.
+    last_source: bool,
+    first_repair: bool,
     packets: Vec<raptorq::EncodingPacket>,
+}
+
+// Notes what `packet` shows about the block size of the sender. That it is another one counts for
+// the whole session, whatever becomes of the packet.
+fn note_evidence<Lifecycle>(
+    receiver: &crate::Receiver<Lifecycle>,
+    session_id: protocol::SessionId,
+    packet: &raptorq::EncodingPacket,
+    block: &mut Block,
+) where
+    Lifecycle: ClientLifecycle,
+{
+    match receiver.raptorq.evidence(packet) {
+        protocol::Evidence::None => return,
+        protocol::Evidence::OtherBlockSize => {
+            receiver.sessions.refuse(session_id);
+            return;
+        }
+        // This packet is about to be discarded, and its number may be that of another block.
+        _ if block.ignore => return,
+        protocol::Evidence::LastSource => block.last_source = true,
+        protocol::Evidence::FirstRepair => block.first_repair = true,
+    }
+    if block.last_source && block.first_repair {
+        receiver.sessions.prove(session_id);
+    }
 }
 
 fn report_other_block_size<Lifecycle>(
@@ -28,6 +57,7 @@ fn report_other_block_size<Lifecycle>(
 
 fn send_to_dispatch<Lifecycle>(
     receiver: &crate::Receiver<Lifecycle>,
+    gate: &mut trust::Gate,
     session_id: protocol::SessionId,
     id: u8,
     blocks: &mut [Block],
@@ -37,6 +67,8 @@ where
     Lifecycle: ClientLifecycle,
 {
     blocks[id as usize].ignore = true;
+    blocks[id as usize].last_source = false;
+    blocks[id as usize].first_repair = false;
 
     let capacity = blocks[id as usize].packets.capacity();
     let replacement = packet_vec_pool
@@ -80,9 +112,11 @@ where
 
             log::error!("lost block {id} (failed to decode with {nb_packets} packets)");
 
-            receiver
-                .to_dispatch
-                .send(dispatch::Message::LostBlock(session_id))?;
+            gate.send(
+                receiver,
+                session_id,
+                dispatch::Message::LostBlock(session_id),
+            )?;
         }
         Some(block) => {
             #[cfg(feature = "prometheus")]
@@ -90,9 +124,11 @@ where
 
             log::trace!("block {id} decoded ({} bytes)", block.serialized().len());
 
-            receiver
-                .to_dispatch
-                .send(dispatch::Message::Block(session_id, block))?;
+            gate.send(
+                receiver,
+                session_id,
+                dispatch::Message::Block(session_id, block),
+            )?;
         }
     }
 
@@ -111,9 +147,11 @@ where
             metrics::counter!("lidi_receive_blocks_lost").increment(1);
             log::error!("lost block {opposite} (too far)");
             log::warn!("synchronization lost received, propagating");
-            receiver
-                .to_dispatch
-                .send(dispatch::Message::LostBlock(session_id))?;
+            gate.send(
+                receiver,
+                session_id,
+                dispatch::Message::LostBlock(session_id),
+            )?;
             return Ok(true);
         }
     }
@@ -125,6 +163,7 @@ where
 // timeout, since no more packets are coming for this window.
 fn flush_pending_blocks<Lifecycle>(
     receiver: &crate::Receiver<Lifecycle>,
+    gate: &mut trust::Gate,
     session_id: protocol::SessionId,
     cur_id: &mut u8,
     min_nb_packets: usize,
@@ -145,7 +184,7 @@ where
                 #[cfg(feature = "prometheus")]
                 metrics::counter!("lidi_receive_blocks_lost").increment(1);
             }
-            let _ = send_to_dispatch(receiver, session_id, *cur_id, blocks, packet_vec_pool)?;
+            let _ = send_to_dispatch(receiver, gate, session_id, *cur_id, blocks, packet_vec_pool)?;
         }
         *cur_id = cur_id.wrapping_add(1);
     }
@@ -157,6 +196,8 @@ where
 fn start_new_window(blocks: &mut [Block], first_packet: &raptorq::EncodingPacket) -> u8 {
     for block in &mut *blocks {
         block.ignore = true;
+        block.last_source = false;
+        block.first_repair = false;
         block.packets.clear();
     }
 
@@ -180,6 +221,7 @@ pub enum Message {
     Packets(Vec<raptorq::EncodingPacket>),
 }
 
+#[allow(clippy::too_many_lines)]
 pub fn start<Lifecycle>(
     receiver: &crate::Receiver<Lifecycle>,
     for_reblock: &crossbeam_channel::Receiver<Message>,
@@ -194,10 +236,14 @@ where
 
     let mut blocks: [_; u8::MAX as usize + 1] = array::from_fn(|_| Block {
         ignore: true,
+        last_source: false,
+        first_repair: false,
         packets: Vec::with_capacity(nb_packets),
     });
 
     let mut session_id = 0;
+
+    let mut gate = trust::Gate::default();
 
     let mut cur_id: u8 = 0;
 
@@ -219,6 +265,7 @@ where
 
                     flush_pending_blocks(
                         receiver,
+                        &mut gate,
                         session_id,
                         &mut cur_id,
                         min_nb_packets,
@@ -227,12 +274,16 @@ where
                     )?;
                 }
 
+                gate.flush(receiver, session_id)?;
+
                 continue;
             }
             Err(e) => return Err(crate::Error::from(e)),
             Ok(message) => match message {
                 Message::NewSession(new_session_id) => {
                     reset = true;
+
+                    gate.flush(receiver, session_id)?;
 
                     session_id = new_session_id;
 
@@ -268,6 +319,8 @@ where
                 blocks[id as usize].ignore = false;
             }
 
+            note_evidence(receiver, session_id, &packet, &mut blocks[id as usize]);
+
             if blocks[id as usize].ignore {
                 #[cfg(feature = "prometheus")]
                 metrics::counter!("lidi_receive_packets_ignored").increment(1);
@@ -297,6 +350,7 @@ where
             log::warn!("probable network interrupt, fast track first block");
             let _ = send_to_dispatch(
                 receiver,
+                &mut gate,
                 session_id,
                 cur_id,
                 &mut blocks,
@@ -308,6 +362,7 @@ where
         while blocks[cur_id as usize].packets.len() >= min_nb_packets {
             reset = send_to_dispatch(
                 receiver,
+                &mut gate,
                 session_id,
                 cur_id,
                 &mut blocks,
@@ -315,5 +370,371 @@ where
             )?;
             cur_id = cur_id.wrapping_add(1);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lidi_command_utils::config;
+    use std::{collections::HashSet, thread, time};
+
+    const SESSION: protocol::SessionId = 7;
+    /// Symbol size at MTU 1500.
+    const SYMBOL: u32 = 1464;
+    /// Of a block.
+    const HEADER: u32 = 11;
+    const RESET_TIMEOUT: time::Duration = time::Duration::from_millis(50);
+
+    struct NoClients;
+
+    impl ClientLifecycle for NoClients {
+        fn start(
+            &self,
+            _endpoint: &config::Endpoint,
+            _client_id: protocol::ClientId,
+        ) -> Result<Box<dyn crate::Client>, crate::Error> {
+            Err(crate::Error::Internal(String::from("no clients")))
+        }
+
+        fn end(&self, _client: Box<dyn crate::Client>, _ok: bool) -> Result<(), crate::Error> {
+            Ok(())
+        }
+    }
+
+    fn raptorq(symbols: u32, repair: u8) -> protocol::RaptorQ {
+        protocol::RaptorQ::new(1500, symbols * SYMBOL, repair).unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    fn receiver(symbols: u32) -> crate::Receiver<NoClients> {
+        let config = config::ReceiveConfig::default();
+        let mut receiver = crate::Receiver::new(&config, raptorq(symbols, 0), NoClients)
+            .unwrap_or_else(|e| panic!("{e}"));
+        receiver.config.reset_timeout = RESET_TIMEOUT;
+        receiver
+    }
+
+    /// Block `id` of a sender whose blocks have `symbols` symbols, without the packets whose
+    /// symbol ids `lost` tells, and the payload it carries: `size` bytes, or what fits in it.
+    fn sized_block(
+        size: u32,
+        symbols: u32,
+        repair: u8,
+        id: u8,
+        lost: impl Fn(u32) -> bool,
+    ) -> (Vec<raptorq::EncodingPacket>, Vec<u8>) {
+        let raptorq = raptorq(symbols, repair);
+        let payload = (0..size.min(symbols * SYMBOL - HEADER))
+            .map(|i| u8::try_from((i * 31 + u32::from(id)) % 251).unwrap())
+            .collect::<Vec<_>>();
+        let block = protocol::Block::new(
+            None,
+            protocol::BlockType::Data,
+            &raptorq,
+            1,
+            u32::from(id),
+            Some(&payload),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        // As a recycled block would: what follows the payload is not zero.
+        let mut data = block.serialized().to_vec();
+        for (i, byte) in data
+            .iter_mut()
+            .enumerate()
+            .skip(payload.len() + HEADER as usize)
+        {
+            *byte = u8::try_from(i * 7 % 253).unwrap();
+        }
+        let mut packets = raptorq.encode(id, &data);
+        packets.retain(|packet| !lost(packet.payload_id().encoding_symbol_id()));
+        (packets, payload)
+    }
+
+    fn block(
+        symbols: u32,
+        repair: u8,
+        id: u8,
+        lost: impl Fn(u32) -> bool,
+    ) -> (Vec<raptorq::EncodingPacket>, Vec<u8>) {
+        sized_block(10_000, symbols, repair, id, lost)
+    }
+
+    fn message(packets: Vec<raptorq::EncodingPacket>) -> Vec<Message> {
+        #[cfg(feature = "receive-mmsg")]
+        return if packets.is_empty() {
+            Vec::new()
+        } else {
+            vec![Message::Packets(packets)]
+        };
+        #[cfg(not(feature = "receive-mmsg"))]
+        packets.into_iter().map(Message::Packet).collect()
+    }
+
+    /// What dispatch gets.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Got {
+        Session(protocol::SessionId),
+        Lost(protocol::SessionId),
+        Payload(protocol::SessionId, Vec<u8>),
+    }
+
+    fn got(receiver: &crate::Receiver<NoClients>) -> Vec<Got> {
+        receiver
+            .for_dispatch
+            .try_iter()
+            .map(|message| match message {
+                dispatch::Message::NewSession(session) => Got::Session(session),
+                dispatch::Message::LostBlock(session) => Got::Lost(session),
+                dispatch::Message::Block(session, block) => {
+                    Got::Payload(session, block.payload().to_vec())
+                }
+            })
+            .collect()
+    }
+
+    /// Runs the worker over the packets of each block in turn, and then, if `idle`, for longer
+    /// than the reset timeout. Returns what dispatch gets after the new session.
+    fn run(
+        receiver: &crate::Receiver<NoClients>,
+        blocks: Vec<Vec<raptorq::EncodingPacket>>,
+        idle: bool,
+    ) -> Vec<Got> {
+        let (to_reblock, for_reblock) = crossbeam_channel::unbounded();
+        to_reblock.send(Message::NewSession(SESSION)).unwrap();
+        for message in blocks.into_iter().flat_map(message) {
+            to_reblock.send(message).unwrap();
+        }
+        thread::scope(|scope| {
+            // Ends with an error once there is nothing more to receive.
+            let worker = scope.spawn(|| start(receiver, &for_reblock));
+            if idle {
+                thread::sleep(4 * RESET_TIMEOUT);
+            }
+            drop(to_reblock);
+            assert!(worker.join().unwrap().is_err());
+        });
+        let mut got = got(receiver);
+        assert_eq!(got.remove(0), Got::Session(SESSION));
+        got
+    }
+
+    const fn none(_: u32) -> bool {
+        false
+    }
+
+    #[test]
+    fn mismatch_whose_proof_is_lost_is_not_delivered() {
+        // The receiver's and the sender's number of symbols, and the source symbol, next to
+        // number 3, whose loss hides the difference.
+        for (k, t, hides) in [
+            (13, 14, 13),
+            (13, 12, 12 + SYMBOL),
+            (14, 13, 13 + SYMBOL),
+            (27, 26, 26 + SYMBOL),
+        ] {
+            let receiver = receiver(k);
+            let blocks = (0..3)
+                .map(|id| block(t, 30, id, |s| s == 3 || s == hides).0)
+                .collect();
+            let got = run(&receiver, blocks, true);
+            assert!(
+                !got.is_empty(),
+                "K {k}, sender {t}: nothing reported as lost"
+            );
+            assert!(
+                got.iter().all(|got| *got == Got::Lost(SESSION)),
+                "K {k}, sender {t}: {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn blocks_before_the_proof_are_delivered_with_it_in_order() {
+        let k = 13;
+        // Each loses one of the two symbols that prove the block size.
+        let (first, payload_0) = block(k, 30, 0, |s| s == k - 1);
+        let (second, payload_1) = block(k, 30, 1, |s| s == k + SYMBOL);
+        let (clean, payload_2) = block(k, 30, 2, none);
+        let (lossy, payload_3) = block(k, 30, 3, |s| s == 3 || s == k - 1);
+        let receiver = receiver(k);
+        assert_eq!(
+            run(&receiver, vec![first, second, clean, lossy], false),
+            [payload_0, payload_1, payload_2, payload_3]
+                .map(|payload| Got::Payload(SESSION, payload))
+        );
+    }
+
+    #[test]
+    fn blocks_without_a_proof_are_lost_when_the_link_goes_idle() {
+        let k = 13;
+        let (packets, _) = block(k, 30, 0, |s| s == k - 1);
+        assert_eq!(run(&receiver(k), vec![packets], true), [Got::Lost(SESSION)]);
+    }
+
+    #[test]
+    fn a_lost_block_keeps_its_place_among_those_held() {
+        let k = 13;
+        let (first, a) = block(k, 30, 0, |s| s == k - 1);
+        // Cannot be decoded.
+        let (lost, _) = block(k, 0, 1, |s| s < 4);
+        let blocks = [first, lost]
+            .into_iter()
+            .chain((2..=WINDOW_WIDTH + 1).map(|id| block(k, 0, id, none).0))
+            .collect();
+        let got = run(&receiver(k), blocks, false);
+        assert_eq!(got[0], Got::Payload(SESSION, a));
+        assert_eq!(got[1], Got::Lost(SESSION));
+        assert!(matches!(got[2], Got::Payload(..)));
+    }
+
+    #[test]
+    fn the_smallest_blocks_are_proved_too() {
+        for k in 1..5 {
+            let (packets, payload) = block(k, 0, 0, none);
+            assert_eq!(
+                run(&receiver(k), vec![packets], false),
+                [Got::Payload(SESSION, payload)],
+                "{k}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_symbol_of_another_block_size_ends_the_trust_in_a_session() {
+        let k = 13;
+        let receiver = receiver(k);
+        let (clean, a) = block(k, 30, 0, none);
+        let (mut strange, _) = block(k, 30, 1, none);
+        // For a block already handled: it shows the difference all the same.
+        let id = raptorq::PayloadId::new(0, k);
+        strange.push(raptorq::EncodingPacket::new(id, vec![0; SYMBOL as usize]));
+        let (later, _) = block(k, 30, 2, none);
+        assert_eq!(
+            run(&receiver, vec![clean, strange, later], false),
+            [
+                Got::Payload(SESSION, a),
+                Got::Lost(SESSION),
+                Got::Lost(SESSION)
+            ]
+        );
+    }
+
+    #[test]
+    fn blocks_held_are_few_and_the_loss_of_too_many_does_not_stop_later_ones() {
+        let k = 13;
+        let count = 20;
+        let unproved = (0..count).map(|id| block(k, 30, id, |s| s == k - 1));
+        let (clean, last) = block(k, 30, count, none);
+        let (packets, mut payloads): (Vec<_>, Vec<_>) = unproved.unzip();
+        payloads.push(last);
+        let got = run(
+            &receiver(k),
+            packets.into_iter().chain([clean]).collect(),
+            false,
+        );
+        // The first 16 are lost together, the others wait for the proof.
+        assert_eq!(got[0], Got::Lost(SESSION));
+        let kept = payloads.split_off(16);
+        assert_eq!(
+            got[1..],
+            kept.into_iter()
+                .map(|payload| Got::Payload(SESSION, payload))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn blocks_held_are_lost_when_the_session_changes() {
+        let k = 13;
+        let receiver = receiver(k);
+        let (to_reblock, for_reblock) = crossbeam_channel::unbounded();
+        let send = |session, packets| {
+            to_reblock.send(Message::NewSession(session)).unwrap();
+            for message in message(packets) {
+                to_reblock.send(message).unwrap();
+            }
+        };
+        send(SESSION, block(k, 30, 0, |s| s == k - 1).0);
+        let (clean, payload) = block(k, 30, 9, none);
+        send(SESSION + 1, clean);
+        drop(to_reblock);
+        assert!(start(&receiver, &for_reblock).is_err());
+        assert_eq!(
+            got(&receiver),
+            [
+                Got::Session(SESSION),
+                Got::Lost(SESSION),
+                Got::Session(SESSION + 1),
+                Got::Payload(SESSION + 1, payload)
+            ]
+        );
+    }
+
+    /// Two ports: what one of them learns about the session holds for the other.
+    #[test]
+    fn a_proof_on_one_port_delivers_what_another_port_holds() {
+        let k = 13;
+        let receiver = receiver(k);
+        let (clean, a) = block(k, 30, 0, none);
+        assert_eq!(
+            run(&receiver, vec![clean], false),
+            [Got::Payload(SESSION, a)]
+        );
+        let (lossy, b) = block(k, 30, 0, |s| s == k - 1);
+        assert_eq!(
+            run(&receiver, vec![lossy], false),
+            [Got::Payload(SESSION, b)]
+        );
+    }
+
+    /// Any two block sizes, with random loss that often takes every packet that shows the
+    /// difference: never wrong data, and with the same size and one clean block all of it.
+    #[test]
+    fn no_pair_of_block_sizes_gives_wrong_data() {
+        // xorshift, so that a failure can be repeated.
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move |below: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % below
+        };
+        let mut delivered = 0;
+        for k in 1..=24 {
+            for t in 1..=24 {
+                let receiver = receiver(k);
+                let hide = random(4) != 0;
+                // Fits in a block of either, so that the receiver finds it valid.
+                let size = k.min(t) * SYMBOL - HEADER;
+                let mut sent = Vec::new();
+                let mut blocks = Vec::new();
+                for id in 0..4 {
+                    let gap = k..k + SYMBOL;
+                    let lost = (0..random(4))
+                        .map(|_| u32::try_from(random(u64::from(t) + 6)).unwrap())
+                        // Past the source symbols, one of the repair symbols.
+                        .map(|s| if s < t { s } else { s + SYMBOL })
+                        .collect::<HashSet<_>>();
+                    let clean = id == 3;
+                    let (packets, payload) = sized_block(size, t, 40, id, |s| {
+                        (hide && gap.contains(&s)) || (!clean && lost.contains(&s))
+                    });
+                    blocks.push(packets);
+                    sent.push(Got::Payload(SESSION, payload));
+                }
+                let got = run(&receiver, blocks, false);
+                for got in &got {
+                    if matches!(got, Got::Payload(..)) {
+                        assert!(
+                            sent.contains(got),
+                            "wrong data: K {k}, sender {t}, hidden {hide}"
+                        );
+                        delivered += 1;
+                    }
+                }
+            }
+        }
+        // The healthy pairs show that the test is not empty.
+        assert!(delivered >= 24, "{delivered}");
     }
 }

@@ -21,25 +21,29 @@ Thank you for helping us keep this project secure!
 
 The UDP packets between `lidi-send` and `lidi-receive` are not authenticated. `lidi-receive`
 drops datagrams of a wrong size, but anyone who can send correctly sized UDP packets to it can
-start a new session and abort the running transfers. So can one such packet carrying the running
-session's id and a packet number that no correct sender uses: its block is rejected, which
-aborts the running transfers. The diode link must therefore carry nothing else.
+start a new session and abort the running transfers. One such packet carrying the running
+session's id and a packet number that no correct sender uses does more: it looks like a sender
+with another block size, so nothing of that session is delivered any more until `lidi-send` is
+restarted. The diode link must therefore carry nothing else.
 
 `mtu` and `block` must be the same on both sides. Blocks carry no checksum and do not say how
-they were encoded: `lidi-receive` notices another block size from the numbering of the
-packets, never delivers such a block, and logs an error. This is not a full protection. Wrong
-data can still be delivered when, in one block, every packet that shows the difference is
-lost and a source packet is lost too. A packet also counts as lost if it arrives after its
-block was handled or outside the receive window, in a batch (`mmsg` mode) that began with
-another session, or is discarded when another session's packet restarts the window. This
-holds whether the receiver's blocks are smaller or larger than the sender's, although larger
-ones also need enough repair packets to be decoded at all. A late or out-of-window packet is
-not kept as evidence: block ids repeat after 256 blocks, so it cannot be attributed to a
-block, and keeping it could reject a healthy block. The closer the two block sizes,
-the likelier it is: when they differ by one packet (about 1.5 kB at MTU 1500), a single
-packet per block shows it, sent right after the last source packet of the smaller block size,
-so that one short burst can lose both. The `hash` option does not prevent delivery, it only
-logs a value to compare with the sender's.
+they were encoded, but the numbering of their packets depends on the block size. With K source
+packets of S bytes each in a block, a sender numbers them 0 to K-1 and its repair packets from
+K+S on. `lidi-receive` delivers nothing of a session until one of its blocks has shown both K-1
+and K+S. Until then it holds up to 16 decoded blocks per port, and then delivers them in order.
+They are lost, and counted in `lidi_receive_blocks_lost`, when the link goes idle for
+`reset_timeout`, the session changes or more than 16 came without that proof. So a short
+transfer on a new session can fail although it could have been decoded, if every one of its
+blocks loses one of those two packets. A packet numbered between K and K+S comes from another
+block size: `lidi-receive` logs an error, and delivers nothing more of that session, whatever it
+showed before.
+
+One case remains in which this proof can be wrong. If the two sides' blocks differ by more than S
+packets (S is 1464 at MTU 1500, so by more than about 2.1 MB; 80 MB at MTU 9000), a sender's own
+packets can carry both numbers. It then also sends all S numbers in between, so wrong data needs
+the loss of at least S packets in a row in the same block, and of a source packet besides. Keep
+`block` below 2 MB, or check that it is the same on both sides. The `hash` option does not
+prevent delivery, it only logs a value to compare with the sender's.
 
 `lidi-receive` resets the consumer's TCP or TLS connection when it cannot deliver a whole
 transfer, also when its process dies; over TLS only a complete transfer ends with

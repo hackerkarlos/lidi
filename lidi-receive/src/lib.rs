@@ -46,6 +46,7 @@ mod dispatch;
 mod reblock;
 mod socket;
 mod throttle;
+mod trust;
 mod udp;
 
 /// Errors returned by the receiver engine and its workers.
@@ -257,6 +258,7 @@ where
     malformed: std::sync::Mutex<throttle::Throttle>,
     // The same for the reblock workers.
     other_block_size: std::sync::Mutex<throttle::Throttle>,
+    sessions: trust::Sessions,
     // Batches drained below are sent back here for the udp worker to reuse, mirroring
     // lidi-send's block_recycler.
     #[cfg(feature = "receive-mmsg")]
@@ -438,6 +440,7 @@ where
             raptorq,
             malformed: std::sync::Mutex::default(),
             other_block_size: std::sync::Mutex::default(),
+            sessions: trust::Sessions::default(),
             #[cfg(feature = "receive-mmsg")]
             packet_vec_recycler,
             to_dispatch,

@@ -105,6 +105,20 @@ const PACKET_HEADER_SIZE: u16 = 20 + 8;
 const RAPTORQ_ALIGNMENT: u16 = 8;
 const RAPTORQ_HEADER_SIZE: u16 = 4;
 
+/// What the symbol id of a packet shows about its sender's block size: see
+/// [`RaptorQ::evidence`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Evidence {
+    /// Nothing by itself.
+    None,
+    /// The last source symbol of a block of this size.
+    LastSource,
+    /// The first repair symbol of a block of this size.
+    FirstRepair,
+    /// The block has another size.
+    OtherBlockSize,
+}
+
 /// `RaptorQ` fountain-code parameters derived from the MTU, block size and repair percentage.
 ///
 /// A single instance is shared by all workers to encode (sender side) and decode (receiver side)
@@ -251,6 +265,31 @@ impl RaptorQ {
         let symbol_size = u32::from(self.config.symbol_size());
         (self.symbol_count..self.symbol_count + symbol_size)
             .contains(&packet.payload_id().encoding_symbol_id())
+    }
+
+    /// What `packet` shows about the block size of its sender.
+    ///
+    /// With `K` source symbols of `S` bytes in a block, a sender numbers its packets 0 to
+    /// `K - 1` and then from `K + S` on (see [`RaptorQ::is_from_other_block_size`]). Together,
+    /// [`Evidence::LastSource`] (`K - 1`) and [`Evidence::FirstRepair`] (`K + S`) prove that it
+    /// has this `K`, for as long as no [`Evidence::OtherBlockSize`] came:
+    /// - with more source symbols, up to `K + S`, there is no symbol `K + S`: the source ends
+    ///   before it, and the repair starts after it;
+    /// - with fewer, down to `K - S`, there is no symbol `K - 1`, for the same reasons;
+    /// - with a difference of more than `S` symbols both can exist, but then so do all `S`
+    ///   symbols in between, each of which is [`Evidence::OtherBlockSize`].
+    #[must_use]
+    pub fn evidence(&self, packet: &raptorq::EncodingPacket) -> Evidence {
+        let id = packet.payload_id().encoding_symbol_id();
+        if self.is_from_other_block_size(packet) {
+            Evidence::OtherBlockSize
+        } else if id + 1 == self.symbol_count {
+            Evidence::LastSource
+        } else if id == self.symbol_count + u32::from(self.config.symbol_size()) {
+            Evidence::FirstRepair
+        } else {
+            Evidence::None
+        }
     }
 
     /// Attempts to reconstruct the source data of block `block_id` from the received `packets`.
@@ -841,5 +880,41 @@ mod tests {
         assert!(rx.symbol_count - tx.symbol_count > u32::from(rx.config.symbol_size()));
         assert!(tx.nb_packets() >= rx.min_nb_packets() - MIN_NB_REPAIR_PACKETS);
         assert!(foreign_ids(&rx, &tx) > 0);
+    }
+
+    // Symbols of 8 bytes, so that the block sizes can differ by more symbols than that.
+    #[test]
+    fn both_proofs_without_a_foreign_id_come_only_from_the_same_block_size() {
+        const SYMBOL: u32 = 8;
+        let new = |symbols, repair| {
+            RaptorQ::new(42, symbols * SYMBOL, repair).unwrap_or_else(|e| panic!("{e}"))
+        };
+        let mut far_apart = 0;
+        for tx_symbols in 1..=30 {
+            for repair in [0, 50, 80] {
+                let tx = new(tx_symbols, repair);
+                let packets = tx.encode(0, &vec![0; tx.block_size() as usize]);
+                for rx_symbols in 1..=30 {
+                    let rx = new(rx_symbols, 0);
+                    let count = |evidence| {
+                        packets
+                            .iter()
+                            .filter(|packet| rx.evidence(packet) == evidence)
+                            .count()
+                    };
+                    let both = 0 < count(Evidence::LastSource) && 0 < count(Evidence::FirstRepair);
+                    let foreign = count(Evidence::OtherBlockSize);
+                    if tx_symbols == rx_symbols {
+                        assert!(both && foreign == 0, "{tx_symbols}, repair {repair}");
+                    } else if both {
+                        // Only then: and every one of the symbols in between shows it.
+                        assert!(tx_symbols.abs_diff(rx_symbols) > SYMBOL);
+                        assert_eq!(foreign, SYMBOL as usize);
+                        far_apart += 1;
+                    }
+                }
+            }
+        }
+        assert!(0 < far_apart);
     }
 }
