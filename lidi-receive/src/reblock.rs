@@ -80,7 +80,9 @@ where
 
             log::error!("lost block {id} (failed to decode with {nb_packets} packets)");
 
-            receiver.to_dispatch.send(dispatch::Message::LostBlock)?;
+            receiver
+                .to_dispatch
+                .send(dispatch::Message::LostBlock(session_id))?;
         }
         Some(block) => {
             #[cfg(feature = "prometheus")]
@@ -109,7 +111,9 @@ where
             metrics::counter!("lidi_receive_blocks_lost").increment(1);
             log::error!("lost block {opposite} (too far)");
             log::warn!("synchronization lost received, propagating");
-            receiver.to_dispatch.send(dispatch::Message::LostBlock)?;
+            receiver
+                .to_dispatch
+                .send(dispatch::Message::LostBlock(session_id))?;
             return Ok(true);
         }
     }

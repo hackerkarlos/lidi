@@ -13,7 +13,7 @@ const WINDOW_WIDTH: protocol::ClientId = protocol::ClientId::MAX / 2;
 
 pub enum Message {
     NewSession(protocol::SessionId),
-    LostBlock,
+    LostBlock(protocol::SessionId),
     Block(protocol::SessionId, protocol::Block),
 }
 
@@ -58,7 +58,13 @@ where
         };
 
         let block = match message {
-            Message::LostBlock => {
+            // Another port still gave up blocks of the session before: no transfer of this one
+            // is concerned.
+            Message::LostBlock(lost_session_id) if lost_session_id != session_id => {
+                log::debug!("ignoring lost block of another session");
+                continue;
+            }
+            Message::LostBlock(_) => {
                 pending_start.clear();
 
                 let actives = receiver.active_transfers.clone();
