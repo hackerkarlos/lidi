@@ -14,18 +14,37 @@ use std::mem;
 /// it: the loss of one of two packets is what prevents it.
 const MAX_HELD: usize = 16;
 
+/// What is known of a session.
+#[derive(PartialEq, Eq)]
+enum Session {
+    Proved,
+    Ended,
+}
+
 /// The sessions whose sender was proved, on any port, to use this receiver's block size.
+///
+/// Those that have ended stay in it, at most one for each session id: a port that lags behind
+/// can still decode a block of one, which must not count for a later sender with the same id.
 #[derive(Default)]
-pub struct Proved(dashmap::DashSet<protocol::SessionId>);
+pub struct Proved(dashmap::DashMap<protocol::SessionId, Session>);
 
 impl Proved {
+    /// Notes the proof for session `id`, unless that has ended.
     pub fn insert(&self, id: protocol::SessionId) {
-        self.0.insert(id);
+        self.0.entry(id).or_insert(Session::Proved);
     }
 
-    /// Forgets the sessions before `id`, whose numbers can come again.
-    pub fn keep_only(&self, id: protocol::SessionId) {
-        self.0.retain(|&other| other == id);
+    pub fn contains(&self, id: protocol::SessionId) -> bool {
+        self.0
+            .get(&id)
+            .is_some_and(|session| *session == Session::Proved)
+    }
+
+    /// Ends session `previous`, as `new` takes its place, whose id can have been used before.
+    pub fn change_session(&self, previous: protocol::SessionId, new: protocol::SessionId) {
+        self.0.insert(previous, Session::Ended);
+        self.0
+            .remove_if(&new, |_, session| *session == Session::Ended);
     }
 }
 
@@ -47,7 +66,7 @@ impl Gate {
     where
         Lifecycle: ClientLifecycle,
     {
-        if receiver.proved.0.contains(&id) {
+        if receiver.proved.contains(id) {
             self.release(receiver)?;
             receiver.to_dispatch.send(message)?;
         } else {
@@ -72,7 +91,7 @@ impl Gate {
     where
         Lifecycle: ClientLifecycle,
     {
-        if receiver.proved.0.contains(&id) {
+        if receiver.proved.contains(id) {
             return self.release(receiver);
         }
         self.lose(receiver, id, "no block proved the block size")
@@ -118,5 +137,46 @@ impl Gate {
             .to_dispatch
             .send(dispatch::Message::LostBlock(id))?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const A: protocol::SessionId = 7;
+    const B: protocol::SessionId = 8;
+    const C: protocol::SessionId = 9;
+
+    #[test]
+    fn a_port_that_lags_behind_does_not_prove_a_later_session_with_the_same_id() {
+        let proved = Proved::default();
+        proved.insert(A);
+        proved.change_session(A, B);
+        proved.insert(A);
+        assert!(!proved.contains(A));
+        proved.change_session(B, A);
+        assert!(!proved.contains(A));
+        proved.insert(A);
+        assert!(proved.contains(A));
+    }
+
+    #[test]
+    fn a_port_two_sessions_behind_proves_nothing_either() {
+        let proved = Proved::default();
+        proved.change_session(A, B);
+        proved.change_session(B, C);
+        proved.insert(A);
+        proved.change_session(C, A);
+        assert!(!proved.contains(A));
+    }
+
+    /// A worker can decode the first blocks of a session before dispatch hears of it.
+    #[test]
+    fn a_proof_that_comes_before_the_change_of_session_is_kept() {
+        let proved = Proved::default();
+        proved.insert(B);
+        proved.change_session(A, B);
+        assert!(proved.contains(B));
     }
 }

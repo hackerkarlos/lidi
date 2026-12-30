@@ -164,8 +164,8 @@ where
             }
             Message::NewSession(new_session_id) => {
                 if new_session_id != session_id {
+                    receiver.proved.change_session(session_id, new_session_id);
                     session_id = new_session_id;
-                    receiver.proved.keep_only(session_id);
 
                     log::info!("new session is {new_session_id:x}");
 
