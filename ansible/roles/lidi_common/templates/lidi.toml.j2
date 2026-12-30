@@ -1,0 +1,42 @@
+{{ ansible_managed | comment }}
+# These four, and the ports, must be the same on both sides.
+mtu = {{ lidi_mtu | int }}
+ports = [ {{ ((lidi_send_to if lidi_side == 'send' else lidi_receive_from).split(':') | last) | int }} ]
+block = {{ lidi_block_bytes | int }}
+repair = {{ lidi_repair_pct | int }}
+max_clients = {{ lidi_max_clients | int }}
+heartbeat = {{ lidi_heartbeat_secs | int }}
+
+[{{ lidi_side }}]
+log = {{ lidi_log_level | to_json }}
+{% if lidi_http_addr | length > 0 %}
+prometheus_listen = {{ lidi_http_addr | to_json }}
+{% endif %}
+{% if lidi_side == 'send' %}
+{%   set options = '[hash=' ~ (lidi_send_hash | bool | lower) ~ ',flush=' ~ (lidi_send_flush | bool | lower) ~ ']:' %}
+{%   set sources = [] %}
+{%   if lidi_send_from_tcp | length > 0 %}
+{%     set _ = sources.append('tcp' ~ options ~ lidi_send_from_tcp) %}
+{%   endif %}
+{%   if lidi_send_from_unix | length > 0 %}
+{%     set _ = sources.append('unix' ~ options ~ lidi_send_from_unix) %}
+{%   endif %}
+from = {{ sources | to_json }}
+to = {{ (lidi_send_to.split(':') | first) | to_json }}
+{%   if lidi_send_to_bind | length > 0 %}
+to_bind = {{ lidi_send_to_bind | to_json }}
+{%   endif %}
+{% else %}
+{%   set options = '[hash=' ~ (lidi_receive_hash | bool | lower) ~ ',flush=' ~ (lidi_receive_flush | bool | lower) ~ ']:' %}
+{%   set sink = ('tcp' ~ options ~ lidi_receive_to_tcp) if lidi_receive_to_tcp | length > 0
+       else ('unix' ~ options ~ lidi_receive_to_unix) %}
+from = {{ (lidi_receive_from.split(':') | first) | to_json }}
+# lidi-send numbers its sources (TCP, then Unix) and lidi-receive picks the
+# destination with that number: both sources lead to the one destination.
+to = {{ [sink, sink] | to_json }}
+abort_timeout = {{ lidi_receive_abort_timeout | int }}
+client_queue_size = {{ lidi_receive_client_queue_size | int }}
+{%   if lidi_receive_reset_timeout | string | length > 0 %}
+reset_timeout = {{ lidi_receive_reset_timeout | int }}
+{%   endif %}
+{% endif %}

@@ -1,0 +1,38 @@
+{{ ansible_managed | comment }}
+[Unit]
+Description=lidi data diode (receiver)
+Documentation=https://anssi-fr.github.io/lidi/
+After=network-online.target
+Wants=network-online.target
+# Keep retrying, for example while the diode interface has no address yet.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+User={{ lidi_user }}
+Group={{ lidi_group }}
+ExecStart={{ lidi_install_prefix }}/lidi-receive {{ lidi_config_dir }}/lidi-receive.toml
+
+Restart=always
+RestartSec=5s
+
+# --- Hardening -------------------------------------------------------------
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+RestrictRealtime=true
+SystemCallArchitectures=native
+{% if lidi_receive_to_unix | length > 0 %}
+# Unix socket lives under {{ lidi_receive_to_unix | dirname }} — must be writable.
+ReadWritePaths={{ lidi_receive_to_unix | dirname }}
+{% endif %}
+
+[Install]
+WantedBy=multi-user.target

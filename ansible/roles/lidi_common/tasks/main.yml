@@ -1,5 +1,7 @@
 ---
-# Shared setup: service user, install method dispatch, common state files.
+# Shared setup: service user, install method dispatch, configuration file.
+# The settings were checked by validate.yml, in the first play of site.yml.
+# `lidi_side` ("send" or "receive") is set by the play.
 
 - name: Create lidi system group
   ansible.builtin.group:
@@ -33,9 +35,19 @@
   ansible.builtin.import_tasks: install_artifact.yml
   when: lidi_install_method == "binary"
 
-- name: Reject unknown install method
-  ansible.builtin.fail:
-    msg: >-
-      lidi_install_method must be "source" or "binary"; got
-      "{{ lidi_install_method }}".
-  when: lidi_install_method not in ["source", "binary"]
+- name: Create the configuration directory
+  ansible.builtin.file:
+    path: "{{ lidi_config_dir }}"
+    owner: root
+    group: "{{ lidi_group }}"
+    mode: "0750"
+    state: directory
+
+- name: Install the configuration file
+  ansible.builtin.template:
+    src: lidi.toml.j2
+    dest: "{{ lidi_config_dir }}/lidi-{{ lidi_side }}.toml"
+    owner: root
+    group: "{{ lidi_group }}"
+    mode: "0640"
+  notify: "Restart lidi-{{ lidi_side }}"

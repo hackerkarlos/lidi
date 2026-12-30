@@ -1,0 +1,162 @@
+---
+# Checks of the settings shared by both sides. Nothing here touches a target, so
+# that a rejected setting leaves every host as it was.
+
+- name: Reject removed variables
+  tags: [validate]
+  ansible.builtin.assert:
+    that: q('ansible.builtin.varnames', item.pattern) | length == 0
+    fail_msg: >-
+      {{ q('ansible.builtin.varnames', item.pattern) | join(', ') }} was removed: {{ item.instead }}.
+      Delete it from your inventory.
+    quiet: true
+  loop:
+    - pattern: '^lidi_batch$'
+      instead: lidi 3 has no batch size setting
+    - pattern: '^lidi_log_file$'
+      instead: the logs go to journald (journalctl -u lidi-send or -u lidi-receive)
+    - pattern: '^lidi_\w*_threads$'
+      instead: lidi 3 sizes its threads from lidi_max_clients and the UDP ports
+    - pattern: '^lidi_\w*_cpu_affinity$'
+      instead: use a systemd drop-in with CPUAffinity= if you need it
+    - pattern: '^lidi_receive_min_repair$'
+      instead: use lidi_repair_pct, the same on both sides
+    - pattern: '^lidi_send_heartbeat$'
+      instead: use lidi_heartbeat_secs, the same on both sides
+    - pattern: '^lidi_receive_heartbeat$'
+      instead: use lidi_heartbeat_secs, the same on both sides
+  loop_control:
+    label: "{{ item.pattern }}"
+
+- name: Check the link parameters
+  tags: [validate]
+  ansible.builtin.assert:
+    that: >-
+      lookup('ansible.builtin.vars', item.name) | string is match('^[0-9]+\Z')
+      and lookup('ansible.builtin.vars', item.name) | int >= item.min
+      and lookup('ansible.builtin.vars', item.name) | int <= item.max
+    fail_msg: >-
+      {{ item.name }} must be a whole number from {{ item.min }} to {{ item.max }}
+      (got "{{ lookup('ansible.builtin.vars', item.name) }}").
+      Remove your setting to get the default.
+    quiet: true
+  loop:
+    - {name: lidi_mtu, min: 1280, max: 9000}
+    - {name: lidi_block_bytes, min: 1, max: 100000000}
+    - {name: lidi_repair_pct, min: 0, max: 99}
+    - {name: lidi_max_clients, min: 1, max: 65535}
+    - {name: lidi_heartbeat_secs, min: 0, max: 86400}
+  loop_control:
+    label: "{{ item.name }}"
+
+# A RaptorQ symbol is the MTU less 34 bytes of headers, rounded down to 8, and a
+# block has at most 56403 of them.
+- name: Check that lidi_block_bytes suits lidi_mtu
+  tags: [validate]
+  ansible.builtin.assert:
+    that:
+      - lidi_block_bytes | int >= (lidi_mtu | int - 34) // 8 * 8
+      - lidi_block_bytes | int // ((lidi_mtu | int - 34) // 8 * 8) <= 56403
+    fail_msg: >-
+      lidi_block_bytes ({{ lidi_block_bytes }}) must hold from 1 to 56403 packets
+      of {{ (lidi_mtu | int - 34) // 8 * 8 }} bytes.
+    quiet: true
+
+- name: Check the install method
+  tags: [validate]
+  ansible.builtin.assert:
+    that: lidi_install_method in ['source', 'binary']
+    fail_msg: >-
+      lidi_install_method must be "source" or "binary" (got "{{ lidi_install_method }}").
+    quiet: true
+
+- name: Check the commit to build
+  tags: [validate]
+  ansible.builtin.assert:
+    that: lidi_source_version | default('') | string is match('^[0-9a-f]{40}\Z')
+    fail_msg: >-
+      lidi_source_version must be a full 40-hex commit of lidi_source_repo
+      (got "{{ lidi_source_version | default('nothing') }}"). A branch or tag can
+      move, and both sides must run the same code.
+    quiet: true
+  when: lidi_install_method == "source"
+
+- name: Check the pre-built binaries
+  when: lidi_install_method == "binary"
+  tags: [validate]
+  block:
+    - name: Check the binary paths and checksums are set
+      ansible.builtin.assert:
+        that:
+          - lookup('ansible.builtin.vars', 'lidi_binary_' ~ item ~ '_path') | length > 0
+          - >-
+            lookup('ansible.builtin.vars', 'lidi_binary_' ~ item ~ '_sha256')
+            | string is match('^[0-9A-Fa-f]{64}\Z')
+        fail_msg: >-
+          lidi_install_method=binary requires lidi_binary_{{ item }}_path (lidi-{{ item }}
+          on the Ansible control node) and lidi_binary_{{ item }}_sha256 (its SHA-256).
+        quiet: true
+      loop: "{{ group_names | intersect(['lidi_send', 'lidi_receive']) | map('regex_replace', '^lidi_', '') }}"
+
+    - name: Read the checksums of the binaries
+      ansible.builtin.stat:
+        path: "{{ lookup('ansible.builtin.vars', 'lidi_binary_' ~ item ~ '_path') }}"
+        checksum_algorithm: sha256
+        get_attributes: false
+        get_mime: false
+      delegate_to: localhost
+      become: false
+      check_mode: false
+      register: lidi_common_binaries
+      loop: "{{ group_names | intersect(['lidi_send', 'lidi_receive']) | map('regex_replace', '^lidi_', '') }}"
+
+    - name: Check the checksums of the binaries
+      ansible.builtin.assert:
+        that: >-
+          item.stat.checksum | default('')
+          == lookup('ansible.builtin.vars', 'lidi_binary_' ~ item.item ~ '_sha256') | lower
+        fail_msg: >-
+          lidi_binary_{{ item.item }}_sha256 does not match
+          {{ lookup('ansible.builtin.vars', 'lidi_binary_' ~ item.item ~ '_path') }}
+          (SHA-256 {{ item.stat.checksum | default('none: no such file') }}).
+        quiet: true
+      loop: "{{ lidi_common_binaries.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+# Both sides must use the same MTU, block size, repair percentage and UDP port.
+# This can be checked only where the inventory holds both of them.
+- name: Compare the two sides
+  tags: [validate]
+  run_once: true
+  ansible.builtin.assert:
+    that: >-
+      lidi_common_link_send == lidi_common_link_receive
+    fail_msg: >-
+      LOW and HIGH differ: {{ item.0 }} has {{ lidi_common_link_send }},
+      {{ item.1 }} has {{ lidi_common_link_receive }}. lidi_mtu, lidi_block_bytes,
+      lidi_repair_pct and the port of lidi_send_to and lidi_receive_from must be
+      the same.
+    quiet: true
+  vars:
+    lidi_common_link_send: >-
+      mtu={{ hostvars[item.0].lidi_mtu }} block={{ hostvars[item.0].lidi_block_bytes }}
+      repair={{ hostvars[item.0].lidi_repair_pct }}
+      port={{ (hostvars[item.0].lidi_send_to | default('') | string).split(':') | last }}
+    lidi_common_link_receive: >-
+      mtu={{ hostvars[item.1].lidi_mtu }} block={{ hostvars[item.1].lidi_block_bytes }}
+      repair={{ hostvars[item.1].lidi_repair_pct }}
+      port={{ (hostvars[item.1].lidi_receive_from | default('') | string).split(':') | last }}
+  loop: "{{ groups['lidi_send'] | default([]) | product(groups['lidi_receive'] | default([])) | list }}"
+
+- name: Show the values the other side must have
+  tags: [validate]
+  ansible.builtin.debug:
+    msg: >-
+      The other side is not in this inventory. Check that it has the same
+      mtu={{ lidi_mtu }} block={{ lidi_block_bytes }} repair={{ lidi_repair_pct }}
+      port={{ ((lidi_send_to if 'lidi_send' in group_names else lidi_receive_from)
+      | default('') | string).split(':') | last }}
+  when: >-
+    groups['lidi_send'] | default([]) | length == 0
+    or groups['lidi_receive'] | default([]) | length == 0

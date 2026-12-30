@@ -1,0 +1,72 @@
+---
+# Checks of the receiver settings; nothing here touches a target.
+
+- name: Validate receiver sink is configured
+  tags: [validate]
+  ansible.builtin.assert:
+    that:
+      - lidi_receive_from | length > 0
+      - (lidi_receive_to_tcp | length > 0) or (lidi_receive_to_unix | length > 0)
+      - not (lidi_receive_to_tcp | length > 0 and lidi_receive_to_unix | length > 0)
+    fail_msg: >-
+      lidi-receive requires lidi_receive_from and exactly one of
+      lidi_receive_to_tcp or lidi_receive_to_unix.
+    quiet: true
+
+- name: Check the receiver addresses
+  tags: [validate]
+  ansible.builtin.assert:
+    that: >-
+      lookup('ansible.builtin.vars', item.name) | length == 0
+      or lookup('ansible.builtin.vars', item.name) is match(item.pattern)
+    fail_msg: >-
+      {{ item.name }} must be {{ item.form }} (got
+      "{{ lookup('ansible.builtin.vars', item.name) }}"). lidi 3 is IPv4 only.
+    quiet: true
+  loop:
+    - {name: lidi_receive_from, form: "<IPv4 address or host name>:<port>", pattern: '^[A-Za-z0-9_.-]+:[0-9]{1,5}\Z'}
+    - {name: lidi_receive_to_tcp, form: "<IPv4 address or host name>:<port>", pattern: '^[A-Za-z0-9_.-]+:[0-9]{1,5}\Z'}
+    - {name: lidi_http_addr, form: "<IPv4 address>:<port>", pattern: '^([0-9]{1,3}[.]){3}[0-9]{1,3}:[0-9]{1,5}\Z'}
+    - {name: lidi_receive_to_unix, form: "an absolute path", pattern: '^/'}
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Check lidi_receive_abort_timeout
+  tags: [validate]
+  ansible.builtin.assert:
+    that: lidi_receive_abort_timeout | string is match('^[1-9][0-9]*\Z')
+    fail_msg: >-
+      lidi_receive_abort_timeout must be a whole number of seconds above 0
+      (got "{{ lidi_receive_abort_timeout }}").
+    quiet: true
+
+- name: Check lidi_receive_client_queue_size
+  tags: [validate]
+  ansible.builtin.assert:
+    that: lidi_receive_client_queue_size | string is match('^[1-9][0-9]*\Z')
+    fail_msg: >-
+      lidi_receive_client_queue_size must be a whole number above 0
+      (got "{{ lidi_receive_client_queue_size }}"); an unbounded queue can take
+      all the memory.
+    quiet: true
+
+- name: Check lidi_receive_reset_timeout
+  tags: [validate]
+  ansible.builtin.assert:
+    that: lidi_receive_reset_timeout | string is match('^([1-9][0-9]*)?\Z')
+    fail_msg: >-
+      lidi_receive_reset_timeout must be empty or a whole number of seconds above 0
+      (got "{{ lidi_receive_reset_timeout }}").
+    quiet: true
+
+- name: Check the receive buffer size
+  tags: [validate]
+  ansible.builtin.assert:
+    that:
+      - lidi_receive_udp_buffer_bytes | string is match('^[1-9][0-9]*\Z')
+      - lidi_receive_udp_buffer_bytes | int <= 2147483647
+    fail_msg: >-
+      lidi_receive_udp_buffer_bytes must be a whole number of bytes up to 2147483647
+      (got "{{ lidi_receive_udp_buffer_bytes }}"). Computed from lidi_mtu,
+      lidi_block_bytes and lidi_repair_pct, it is too large when the block is.
+    quiet: true

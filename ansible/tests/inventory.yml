@@ -1,0 +1,23 @@
+---
+# Inventory of ansible/tests/run.sh: two containers, `low` and `high`, joined by a
+# Docker network. The diode link uses addresses that run.sh adds to their eth0.
+all:
+  vars:
+    ansible_user: root
+  children:
+    lidi_send:
+      hosts:
+        low:
+          lidi_install_method: binary
+          lidi_binary_send_path: /bins/release/lidi-send
+          lidi_send_from_tcp: "127.0.0.1:5000"
+          lidi_send_to: "10.250.7.2:6000"
+          # A container has no udev, so no device unit for the neighbour unit.
+          lidi_send_static_arp: false
+    lidi_receive:
+      hosts:
+        high:
+          lidi_install_method: binary
+          lidi_binary_receive_path: /bins/release/lidi-receive
+          lidi_receive_from: "10.250.7.2:6000"
+          lidi_receive_to_tcp: "127.0.0.1:7000"

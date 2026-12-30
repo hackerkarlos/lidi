@@ -8,7 +8,7 @@
     state: restarted
     daemon_reload: true
 
-- name: Reload and restart lidi-send
+- name: Restart lidi-send
   ansible.builtin.systemd:
     name: lidi-send.service
     state: restarted

@@ -1,13 +1,5 @@
 ---
-- name: Validate receiver sink is configured
-  ansible.builtin.assert:
-    that:
-      - lidi_receive_from | length > 0
-      - (lidi_receive_to_tcp | length > 0) or (lidi_receive_to_unix | length > 0)
-      - not (lidi_receive_to_tcp | length > 0 and lidi_receive_to_unix | length > 0)
-    fail_msg: >-
-      diode-receive requires lidi_receive_from and exactly one of
-      lidi_receive_to_tcp or lidi_receive_to_unix.
+# The settings were checked by validate.yml, in the first play of site.yml.
 
 - name: Install kernel UDP-buffer sysctl drop-in
   ansible.builtin.template:
@@ -16,17 +8,36 @@
     owner: root
     group: root
     mode: "0644"
-  notify: Reload sysctl
-  when: lidi_receive_apply_sysctl
+  when: lidi_receive_apply_sysctl | bool
 
-- name: Install diode-receive systemd unit
+# Applied here and not in a handler: lidi-receive sizes its socket when it
+# starts. A larger value already in place is left alone.
+- name: Read net.core.rmem_max
+  ansible.builtin.slurp:
+    src: /proc/sys/net/core/rmem_max
+  register: lidi_receive_rmem_max
+  when: lidi_receive_apply_sysctl | bool
+
+- name: Raise net.core.rmem_max
+  ansible.builtin.command:
+    cmd: "sysctl -w net.core.rmem_max={{ lidi_receive_udp_buffer_bytes | int }}"
+  changed_when: true
+  notify: Restart lidi-receive
+  when:
+    - lidi_receive_apply_sysctl | bool
+    - lidi_receive_rmem_max.content | b64decode | int < lidi_receive_udp_buffer_bytes | int
+
+- name: Install lidi-receive systemd unit
   ansible.builtin.template:
-    src: diode-receive.service.j2
+    src: lidi-receive.service.j2
     dest: /etc/systemd/system/lidi-receive.service
     owner: root
     group: root
     mode: "0644"
-  notify: Reload and restart lidi-receive
+  notify: Restart lidi-receive
+
+- name: Apply pending restarts
+  ansible.builtin.meta: flush_handlers
 
 - name: Enable lidi-receive
   ansible.builtin.systemd:
