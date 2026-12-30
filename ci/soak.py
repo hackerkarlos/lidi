@@ -126,13 +126,14 @@ class Run:
         with self._lock:
             self.registered[client, number] = size
 
-    def could_be_a_transfer(self, head):
-        """Whether `head`, less than a header, begins a transfer that is still to arrive."""
+    def transfers_beginning(self, head):
+        """[client, number] of each transfer still to arrive that `head`, less than a header,
+        is the beginning of."""
         with self._lock:
             waiting = [(key, size) for key, size in self.registered.items()
                        if key not in self.delivered]
-        return any(Source(self.filler, *key, size).chunk(0).startswith(head)
-                   for key, size in waiting)
+        return [list(key) for key, size in waiting
+                if Source(self.filler, *key, size).chunk(0).startswith(head)]
 
     # Clients.
 
@@ -214,8 +215,11 @@ class Run:
                 end = 'reset'
             except OSError as failure:
                 end = repr(failure)
-        if source is None and head and not self.could_be_a_transfer(head):
-            record['bad_offset'] = 0
+        if source is None and head:
+            # Which of them it was, the verdict decides.
+            record['candidates'] = self.transfers_beginning(head)
+            if not record['candidates']:
+                record['bad_offset'] = 0
         self.finish_connection(record, digest, end)
 
     def finish_connection(self, record, digest, end):

@@ -127,61 +127,93 @@ Target rate: ______ MiB/s. Install `pv` on LOW. Restart nothing during the run.
 
 `pv` holds the rate only while a file is being sent, and HIGH needs a few seconds
 between two files. So set `RATE` 5 % above the target, and use a file that takes
-about 5 minutes to send. What counts is what arrived over the whole window.
+about 5 minutes to send. What counts is what arrived over 24 hours, read on HIGH:
+bytes and clock at the start and at the end, while LOW is still sending.
+
+Define these first, on each host, in the shell that will use them:
+
+```bash
+# HIGH: one line per loss counter; fails when the page or one of them is missing
+counters() {
+    page=$(curl -fsS http://127.0.0.1:9002/metrics) || return 1
+    for series in '^lidi_receive_blocks_lost ' '^lidi_receive_blocks_decode_failed ' \
+        '^lidi_receive_client_queue_full ' '^lidi_transfers_total[{].*result="aborted"'; do
+        printf '%s\n' "$page" | grep -- "$series" || return 1
+    done
+}
+# HIGH: the time, and the bytes that have arrived so far
+reading() {
+    done_bytes=$(awk '{ sum += $1 } END { printf "%.0f", sum }' received.log)
+    current=$(stat -c %s received.bin 2>/dev/null || echo 0)
+    echo "$(date +%s) $((done_bytes + current))"
+}
+```
+
+```bash
+# LOW
+counters() {
+    page=$(curl -fsS http://127.0.0.1:9001/metrics) || return 1
+    for series in '^lidi_error_udp_packets[ {]' '^lidi_transfers_total[{].*result="aborted"'; do
+        printf '%s\n' "$page" | grep -- "$series" || return 1
+    done
+}
+```
 
 Just before the run, on each host:
 
 ```bash
 # HIGH
-curl -s http://127.0.0.1:9002/metrics | grep -E 'blocks_lost|decode_failed|client_queue_full|"aborted"' > before.txt
+counters > before.txt || echo FAILED
 nstat -az UdpRcvbufErrors; ip -s link show <IF-HIGH>                    # note both
 ps -o rss= -C lidi-receive
 # LOW
-curl -s http://127.0.0.1:9001/metrics | grep -E 'lidi_error_udp_packets|"aborted"' > before.txt
+counters > before.txt || echo FAILED
 ```
 
 Then the run:
 
 ```bash
-# HIGH: one line in received.log for each connection, with the bytes that arrived
-rm -f received.log received.sha256
+# HIGH, first shell: one line in received.log for each file that arrived
+rm -f received.bin received.sha256
+: > received.log
 while true; do
     nc -l 7000 > received.bin
-    stat -c %s received.bin >> received.log
     mv received.bin done.bin                       # hash it while the next one arrives
+    stat -c %s done.bin >> received.log
     sha256sum < done.bin | cut -d' ' -f1 >> received.sha256 &
 done
-# LOW, once HIGH is listening
+# LOW, once HIGH is listening: sends until the file `stop` exists
 RATE=11010048                                   # bytes/s: here 10 MiB/s and 5 %
 head -c "$((RATE * 300))" /dev/urandom > test.bin
 hash=$(sha256sum test.bin | cut -d' ' -f1)
-rm -f sent.sha256
-start=$(date +%s)
-while [ "$(($(date +%s) - start))" -lt 86400 ]; do
+rm -f sent.sha256 stop
+while [ ! -e stop ]; do
     echo "$hash" >> sent.sha256
     pv -q -L "$RATE" test.bin | nc -N 127.0.0.1 5000
     sleep 5
 done
-echo "window: $(($(date +%s) - start)) s"
+# HIGH, second shell, in the same directory, once the first file is arriving
+reading > first.txt; sleep 86400; reading > last.txt
+sleep 30; reading                               # more bytes than last.txt: LOW is still sending
 ```
 
-After LOW has printed the window and HIGH's last file has arrived, stop the HIGH
-loop with Ctrl-C, `wait` for the last checksum, and, with LOW's number of seconds:
+Then, on LOW, `touch stop` in a second shell and wait for the loop to end. When the
+last file has arrived, stop the HIGH loop with Ctrl-C and `wait` for its checksum.
 
 ```bash
 # HIGH
-awk -v seconds=<WINDOW> '{ bytes += $1 } END { printf "%.2f MiB/s\n", bytes / seconds / 1048576 }' received.log
-curl -s http://127.0.0.1:9002/metrics | grep -E 'blocks_lost|decode_failed|client_queue_full|"aborted"' | diff before.txt -
+cat first.txt last.txt | awk 'NR == 1 { t = $1; b = $2 } NR == 2 { printf "%d s, %.2f MiB/s\n", $1 - t, ($2 - b) / ($1 - t) / 1048576 }'
+counters > after.txt && [ "$(wc -l < before.txt)" -eq 4 ] && diff before.txt after.txt && echo UNCHANGED || echo FAILED
 # LOW
-curl -s http://127.0.0.1:9001/metrics | grep -E 'lidi_error_udp_packets|"aborted"' | diff before.txt -
+counters > after.txt && [ "$(wc -l < before.txt)" -eq 2 ] && diff before.txt after.txt && echo UNCHANGED || echo FAILED
 ```
 
 | Step | Command | Expected | Result |
 |------|---------|----------|--------|
-| 2.4.1 | the `awk` line on HIGH | at least the target rate | |
+| 2.4.1 | the `first.txt last.txt` line on HIGH, and the reading 30 s after the end | at least 86400 s and the target rate; the later reading has more bytes | |
 | 2.4.2 | compare `sent.sha256` and `received.sha256` with `diff` | no difference | |
-| 2.4.3 | both: the `diff` with `before.txt` | no output: no loss counter rose during the run | |
-| 2.4.4 | both: `curl -s http://127.0.0.1:900X/metrics \| grep uptime` | at least the window: no restart | |
+| 2.4.3 | both: the `after.txt` line | `UNCHANGED`: both readings have every counter and none rose | |
+| 2.4.4 | both: `curl -s http://127.0.0.1:900X/metrics \| grep uptime` | at least 86400: no restart | |
 | 2.4.5 | HIGH: `nstat -az UdpRcvbufErrors`; `ip -s link show <IF-HIGH>` | the same drop and error counts as before the run | |
 | 2.4.6 | both: `ps -o rss= -C lidi-send` / `lidi-receive`, after 1 hour and at the end | about the same | |
 

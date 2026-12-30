@@ -110,6 +110,20 @@ def unnamed_reset(run, index, lost_block_at=None):
     return record
 
 
+def add_reset(run, at, candidates=None):
+    """A connection reset at `at` before a header had arrived, counted by lidi-receive.
+    `candidates` are the transfers that what did arrive begins; with none, nothing arrived."""
+    record = {'type': 'recv', 'client': None, 'n': None, 'bytes': 0, 'sha256': 'x',
+              'end': 'reset', 'bad_offset': None, 't': at}
+    if candidates:
+        record.update(bytes=12, candidates=candidates)
+    run['transfers'].append(record)
+    for sample in run['samples']:
+        if sample['t'] >= at:
+            sample['receive']['started'] += 1
+            sample['receive']['aborted'] += 1
+
+
 class Verdict(unittest.TestCase):
     def problems(self, change=None, raw=None):
         run = good_run()
@@ -249,6 +263,73 @@ class Verdict(unittest.TestCase):
         def change(run):
             unnamed_reset(run, 20, lost_block_at=recv(run, 20)['t'])
         self.assertEqual(self.problems(change), [])
+
+    # Indexes 20 and 21 are transfers (0, 20), sent 405-410 s, and (0, 21), sent 425-430 s.
+    # A reset can stand for a send from its start until 90 s after its end.
+
+    def test_a_reset_before_the_send_it_could_stand_for_fails(self):
+        def change(run):
+            lose_transfers(run, [20], blocks_at=[(310, 1)])
+            add_reset(run, 395)
+        self.assert_fails('stands for no transfer', change)
+
+    def test_a_reset_long_after_the_only_send_fails(self):
+        def change(run):
+            lose_transfers(run, [20], blocks_at=[(420, 1)])
+            add_reset(run, 501)
+        self.assert_fails('stands for no transfer', change)
+
+    def test_a_reset_with_the_header_of_another_client_fails(self):
+        def change(run):
+            lose_transfers(run, [20], blocks_at=[(420, 1)])
+            add_reset(run, 411, candidates=[[1, 20]])
+        self.assert_fails('stands for no transfer', change)
+
+    def test_a_reset_with_a_matching_partial_header_passes(self):
+        def change(run):
+            lose_transfers(run, [20], blocks_at=[(420, 1)])
+            add_reset(run, 411, candidates=[[0, 20]])
+        self.assertEqual(self.problems(change), [])
+
+    def test_a_partial_header_without_its_candidates_fails(self):
+        def change(run):
+            lose_transfers(run, [20], blocks_at=[(420, 1)])
+            add_reset(run, 411)
+            run['transfers'][-1]['bytes'] = 12
+        self.assert_fails('candidates', change)
+
+    def test_two_resets_and_one_send_fail(self):
+        def change(run):
+            lose_transfers(run, [20], blocks_at=[(420, 2)])
+            add_reset(run, 411)
+            add_reset(run, 412)
+        self.assert_fails('stands for no transfer', change)
+
+    def test_two_resets_find_the_one_pairing_that_names_allow(self):
+        def change(run):
+            lose_transfers(run, [20, 21], blocks_at=[(440, 1)])
+            add_reset(run, 440)
+            add_reset(run, 441, candidates=[[0, 21]])
+        self.assertEqual(self.problems(change), [])
+
+    def test_the_pairing_that_the_losses_allow_is_found(self):
+        # The loss at 460 is too late for (0, 20) to be missing: the reset must stand for it.
+        def change(run):
+            lose_transfers(run, [20, 21], blocks_at=[(460, 1)])
+            add_reset(run, 500)
+        self.assertEqual(self.problems(change), [])
+
+    def test_the_loss_of_a_reset_cannot_come_before_its_send(self):
+        def change(run):
+            lose_transfers(run, [20, 21], blocks_at=[(380, 1)])
+            add_reset(run, 465, candidates=[[0, 21]])
+        self.assert_fails('no loss counter rose near the abort', change)
+
+    def test_a_named_reset_outside_the_time_of_its_send_fails(self):
+        def change(run):
+            record = abort_one(run, 20, lost_block_at=600)
+            record['t'] = 600
+        self.assert_fails('outside the time of its send', change)
 
     def test_a_reset_that_no_transfer_was_under_way_for_fails(self):
         def change(run):

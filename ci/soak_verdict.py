@@ -21,6 +21,8 @@ PARTS = 8
 MEMORY_TOLERANCE = 0.10
 # Of what the two clients would deliver at their configured rate.
 LEAST_LOAD = 0.5
+# How many ways of pairing unnamed resets with sends are tried before giving up, which fails.
+PAIRING_TRIES = 10_000
 # The counters that show that data was lost: blocks on the receiver, datagrams on the sender.
 LOSS_COUNTERS = (('receive', 'blocks_lost'), ('receive', 'decode_failed'), ('send', 'udp_errors'))
 SAMPLE_FIELDS = ('rss', 'pid', 'uptime', 'started', 'finished', 'aborted', 'active')
@@ -164,6 +166,52 @@ def unexplained(events, increments):
     return left
 
 
+def largest_pairing(choices):
+    """{reset: send}, with as many resets paired as can be and no send used twice.
+    `choices` lists for each reset the sends it can stand for."""
+    holder = {}
+
+    def place(reset, seen):
+        for send in choices[reset]:
+            if send not in seen:
+                seen.add(send)
+                if send not in holder or place(holder[send], seen):
+                    holder[send] = reset
+                    return True
+        return False
+
+    for reset in range(len(choices)):
+        place(reset, set())
+    return {reset: send for send, reset in holder.items()}
+
+
+def pairing_the_losses_allow(choices, paired, events, increments):
+    """A pairing of the resets of `paired` with which every event has its loss; `paired`
+    itself when none is found. `events(pairing, complete)` are the events of a pairing, of
+    all transfers or only of those already decided."""
+    order = sorted(paired, key=lambda reset: len(choices[reset]))
+    tries = PAIRING_TRIES
+
+    def search(chosen):
+        nonlocal tries
+        if len(chosen) == len(order):
+            return None if unexplained(events(chosen, True), increments) else chosen
+        reset = order[len(chosen)]
+        for send in choices[reset]:
+            if send in chosen.values() or tries <= 0:
+                continue
+            tries -= 1
+            trial = {**chosen, reset: send}
+            if not unexplained(events(trial, False), increments):
+                found = search(trial)
+                if found is not None:
+                    return found
+        return None
+
+    found = search({})
+    return paired if found is None else found
+
+
 def check_transfers(config, transfers, samples, problems):
     sent, received, unidentified = {}, collections.defaultdict(list), []
     for record in transfers:
@@ -207,26 +255,66 @@ def check_transfers(config, transfers, samples, problems):
         elif key not in received:
             missing.append(source)
 
+    # A sample shows a loss up to `window` late; a reset follows its send, and the loss
+    # that caused it, by `delay` at most.
     window = 3 * config['interval']
-    abort_window = config['abort_timeout'] + window
-    # A reset that names no transfer stands for the latest one that was under way and that
-    # nothing else accounts for. What is left after that is missing.
-    for record in sorted(nameless, key=lambda r: r['t']):
-        under_way = [s for s in missing if s['start'] <= record['t'] + window
-                     and s['t'] >= record['t'] - abort_window]
-        if under_way:
-            missing.remove(max(under_way, key=lambda s: s['start']))
-        else:
-            problems.append(f'a reset stands for no transfer that was under way: {record}')
-    aborted = resets + nameless
+    delay = config['abort_timeout'] + window
 
+    def under_way(source, t):
+        return source['start'] <= t <= source['t'] + delay
+
+    def abort_event(record, source):
+        earliest = record['t'] - delay
+        if source:
+            earliest = max(earliest, source['start'] - window)
+        return (earliest, record['t'] + window,
+                f'no loss counter rose near the abort at {record["t"]} s: {record}')
+
+    def missing_event(source):
+        return (source['start'] - window, source['t'] + window,
+                f'transfer ({source["client"]}, {source["n"]}) never reached the consumer and '
+                'no loss counter rose near it that is not used up')
+
+    for record in resets:
+        if not under_way(sent[record['client'], record['n']], record['t']):
+            problems.append(f'a reset outside the time of its send: {record}')
+
+    # A reset that names no transfer stands for one that was under way, that what did arrive
+    # begins, and that nothing else accounts for. What is left after that is missing.
     increments = loss_increments(samples)
-    events = [(r['t'] - abort_window, r['t'] + window,
-               f'no loss counter rose near the abort at {r["t"]} s: {r}') for r in aborted]
-    events += [(s['start'] - window, s['t'] + window,
-                f'transfer ({s["client"]}, {s["n"]}) never reached the consumer and no loss '
-                'counter rose near it that is not used up') for s in missing]
-    problems.extend(unexplained(events, increments))
+    nameless.sort(key=lambda record: record['t'])
+    choices = []
+    for record in nameless:
+        fitting = [number for number, source in enumerate(missing)
+                   if under_way(source, record['t'])
+                   and (record['bytes'] == 0
+                        or [source['client'], source['n']] in record['candidates'])]
+        # First those that only this reset can account for.
+        fitting.sort(key=lambda number: (
+            not unexplained([missing_event(missing[number])], increments),
+            -missing[number]['start']))
+        choices.append(fitting)
+
+    named = [abort_event(record, sent[record['client'], record['n']]) for record in resets]
+
+    def events(pairing, complete):
+        found = named + [abort_event(nameless[reset], missing[send])
+                         for reset, send in pairing.items()]
+        if complete:
+            found += [abort_event(record, None) for reset, record in enumerate(nameless)
+                      if reset not in pairing]
+            found += [missing_event(source) for number, source in enumerate(missing)
+                      if number not in pairing.values()]
+        return found
+
+    pairing = pairing_the_losses_allow(choices, largest_pairing(choices), events, increments)
+    for reset, record in enumerate(nameless):
+        if reset not in pairing:
+            problems.append(f'a reset stands for no transfer that was under way: {record}')
+    problems.extend(unexplained(events(pairing, True), increments))
+    missing = [source for number, source in enumerate(missing)
+               if number not in pairing.values()]
+    aborted = resets + nameless
 
     check_coverage(config, complete, problems)
     check_load(config, complete, problems)

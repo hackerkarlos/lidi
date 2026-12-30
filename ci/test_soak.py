@@ -86,6 +86,18 @@ class Reader(unittest.TestCase):
         for length in (1, 8, 12, 20, 31):
             self.assert_accepted(self.consume(self.data[:length], reset=True))
 
+    def test_a_partial_header_keeps_the_transfers_it_could_begin(self):
+        self.run_.register(0, 3, SIZE)
+        self.run_.register(1, 8, SIZE)
+        record = self.consume(self.data[:12], reset=True)  # up to the client number
+        self.assertEqual(sorted(record['candidates']), [[1, 7], [1, 8]])
+        record = self.consume(self.data[:16], reset=True)  # and the transfer number
+        self.assertEqual(record['candidates'], [[1, 7]])
+
+    def test_a_connection_without_a_partial_header_has_no_candidates(self):
+        self.assertNotIn('candidates', self.consume(b''))
+        self.assertNotIn('candidates', self.consume(self.data))
+
     def test_a_partial_header_with_a_damaged_client_is_refused(self):
         self.assert_refused(self.consume(self.header(client=3)[:12], reset=True))
 
