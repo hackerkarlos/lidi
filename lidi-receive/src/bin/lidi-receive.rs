@@ -363,7 +363,8 @@ mod tests {
         let queued = fill(&mut stream);
 
         let limit = time::Duration::from_secs(1);
-        // Enough to open the window, and well under a third of what is queued.
+        // Enough to open the window (Linux 7.3 needs more than a quarter of what is queued), and
+        // too little to wake a blocked writer.
         consumer.set_read_timeout(Some(2 * limit)).unwrap();
         let mut client = bounded(stream, Some(limit), net::TcpStream::set_write_timeout)
             .unwrap_or_else(|e| panic!("{e}"));
@@ -371,7 +372,7 @@ mod tests {
         thread::scope(|scope| {
             scope.spawn(|| {
                 thread::sleep(limit / 10);
-                consumer.read_exact(&mut vec![0; queued / 8]).unwrap();
+                consumer.read_exact(&mut vec![0; queued * 3 / 8]).unwrap();
             });
             client.write_all(&[0; 16 * 1024]).unwrap();
         });
