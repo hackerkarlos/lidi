@@ -47,6 +47,12 @@ jobs:
       - name: Run unit tests
         run: cargo test --workspace --locked
 
+      # the soak test judges hours of running: its own tests take seconds
+      - name: Test the soak test
+        run: |
+          python3 ci/test_soak.py
+          python3 ci/test_soak_verdict.py
+
   msrv:
     name: Build and test with the minimum Rust version
     runs-on: ubuntu-26.04
