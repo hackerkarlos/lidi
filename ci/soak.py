@@ -58,6 +58,9 @@ from = "127.0.0.1"
 to = [{SINK}, {SINK}]
 abort_timeout = {ABORT_TIMEOUT}
 client_queue_size = 1024
+max_queued_blocks = 3200
+dispatch_queue_size = 128
+clients_queue_size = 256
 """
 
 # net.core.rmem_max as ansible sets it for these settings (ansible/README.md, "Kernel buffer").
