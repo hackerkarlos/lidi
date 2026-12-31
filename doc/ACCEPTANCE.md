@@ -47,9 +47,9 @@ Docker daemon or of the machine ends it, and it is not resumed.
 
 | Step | Command | Expected | Result |
 |------|---------|----------|--------|
-| 1.0 | `sysctl net.core.rmem_max` on the Docker machine | 30670500 or more | |
-| 1.1 | `ci/soak.sh start` | `started for 28800 s`, no `WARNING` | |
-| 1.2 | `ci/soak.sh evaluate` | `VERDICT: PASS` (note `complete`, `aborted`, `complete_bytes`) | |
+| 1.0 | `sysctl net.core.rmem_max` on the Docker machine | 30670500 or more | 4194304: smaller than in production, see 1.1 |
+| 1.1 | `ci/soak.sh start` | `started for 28800 s`, no `WARNING` | 2026-12-31, commit `c9e0cd4`: started, with the `WARNING` about the smaller socket buffer (4194304) |
+| 1.2 | `ci/soak.sh evaluate` | `VERDICT: PASS` (note `complete`, `aborted`, `complete_bytes`) | **PASS**: `complete` 14708 of 14708, `aborted` 0, `complete_bytes` 1152418223567; 850094 of 849712115 packets dropped, no socket buffer errors |
 
 ## Part 2: the real diode
 
@@ -299,7 +299,7 @@ Also known:
 | Part | Date | Commit | Run by | Result | Notes |
 |------|------|--------|--------|--------|-------|
 | 1. Trial, 5 minutes (not the acceptance run) | 2026-12-30 | lidi as in `dbf6a19`, soak test as in this file's commit | Claude | PASS | `net.core.rmem_max` 4194304, **below** the 30670500 of 1.0: a smaller socket buffer than in production; no datagram dropped for want of it |
-| 1. Soak, 8 hours | | | | | |
+| 1. Soak, 8 hours | 2026-12-31 | `c9e0cd4` | Claude | PASS | 14708 files, 1.15 TB, none lost, reset or wrong. Memory from the second to the last hour: `lidi-send` +0.1 %, `lidi-receive` +0.0 %. An earlier run at `9bb759f` failed on memory growth, fixed in `c9e0cd4`. `net.core.rmem_max` 4194304, below the 30670500 of 1.0 |
 | 2.0 Deployment | | | | | |
 | 2.1 LOW reboot, static ARP | | | | | |
 | 2.2 Cable pulled | | | | | |
