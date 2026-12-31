@@ -121,8 +121,6 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lidi_command_utils::config;
-    use std::{io::Write, os::unix::net::UnixStream};
 
     const SECOND: time::Duration = time::Duration::from_secs(1);
 
@@ -177,8 +175,12 @@ mod tests {
     }
 
     /// Two sources at once, with the counter come round to the id of the first.
+    #[cfg(unix)]
     #[test]
     fn two_live_sources_never_send_with_the_same_id() {
+        use lidi_command_utils::config;
+        use std::{io::Write, os::unix::net::UnixStream};
+
         let raptorq = protocol::RaptorQ::new(1500, 20_000, 0).unwrap_or_else(|e| panic!("{e}"));
         let sender = crate::Sender::new(&config::SendConfig::default(), raptorq)
             .unwrap_or_else(|e| panic!("{e}"));
