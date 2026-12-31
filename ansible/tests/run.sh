@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # End-to-end test of the playbook against two Debian 12 systemd containers.
 #
-# On the build host, from the root of the checkout (the lock keeps it from running
-# beside another end-to-end stack):
+# From the root of the checkout, and not beside another end-to-end stack:
 #
-#   ~/.claude/orca/remote-run ~/.claude/orca/with-lock lidi-e2e ansible/tests/run.sh
+#   ansible/tests/run.sh
 #
-# The host's copy has no .git: see LIDI_STABLE_TAR below.
+# In a copy without .git, see LIDI_STABLE_TAR below.
 #
 # Needs Docker on Linux (privileged containers) and flock(1). Environment:
 #   LIDI_ROLLBACK_BIN   directory with the saved 2.1.1 diode-send and diode-receive
