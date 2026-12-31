@@ -12,7 +12,7 @@ use std::{collections, io::Read, sync, thread, time};
 /// the receiver, which holds an incomplete block, and those behind it, until its link has been
 /// idle for `reset_timeout` (2 seconds by default). A minute leaves a wide margin for both, and
 /// all ids are only used up by more than 1000 transfers per second.
-const QUARANTINE: time::Duration = time::Duration::from_secs(60);
+const QUARANTINE: time::Duration = time::Duration::from_mins(1);
 
 /// How often a transfer that found no free client id looks again.
 const RETRY_DELAY: time::Duration = time::Duration::from_millis(100);

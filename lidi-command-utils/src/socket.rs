@@ -236,9 +236,10 @@ pub fn set_recv_buffer_size(socket: &net::UdpSocket, size: i32) -> Result<(), io
     setsockopt_buffer_size(socket, size, SO_RCVBUF)
 }
 
-/// Chooses how closing `socket` ends the connection, also when the process dies: with a reset
-/// when `enabled`, so that the peer cannot take what it received for the whole stream, else
-/// normally (the default).
+/// Chooses how closing `socket` ends the connection, also when the process dies.
+///
+/// With a reset when `enabled`, so that the peer cannot take what it received for the whole
+/// stream, else normally (the default).
 ///
 /// # Errors
 ///
