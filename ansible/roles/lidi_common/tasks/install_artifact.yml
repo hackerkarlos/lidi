@@ -2,40 +2,35 @@
 # Copy a pre-built binary from the control node to the target. Use this for
 # air-gapped receivers, or when you build once and deploy to a fleet.
 
-- name: Validate binary path is set for sender hosts
-  ansible.builtin.assert:
-    that:
-      - lidi_binary_send_path | length > 0
-    fail_msg: >-
-      lidi_install_method=binary requires lidi_binary_send_path to point at
-      a pre-built diode-send on the Ansible control node.
-  when: "'lidi_send' in group_names"
+# An air-gapped host has no package lists to update: try without that first.
+- name: Install the OpenSSL 3 runtime (Debian/Ubuntu)
+  when: ansible_os_family == "Debian"
+  block:
+    - name: Install the OpenSSL package
+      ansible.builtin.apt:
+        name: "{{ lidi_runtime_packages_debian }}"
+        state: present
+  rescue:
+    - name: Update the package lists and install the OpenSSL package
+      ansible.builtin.apt:
+        name: "{{ lidi_runtime_packages_debian }}"
+        state: present
+        update_cache: true
 
-- name: Validate binary path is set for receiver hosts
-  ansible.builtin.assert:
-    that:
-      - lidi_binary_receive_path | length > 0
-    fail_msg: >-
-      lidi_install_method=binary requires lidi_binary_receive_path to point
-      at a pre-built diode-receive on the Ansible control node.
-  when: "'lidi_receive' in group_names"
+- name: Install the OpenSSL 3 runtime (RHEL/Fedora)
+  ansible.builtin.dnf:
+    name: "{{ lidi_runtime_packages_redhat }}"
+    state: present
+  when: ansible_os_family == "RedHat"
 
-- name: Copy diode-send binary
+- name: "Copy the binary lidi-{{ lidi_side }}"
   ansible.builtin.copy:
-    src: "{{ lidi_binary_send_path }}"
-    dest: "{{ lidi_install_prefix }}/diode-send"
+    src: "{{ lookup('ansible.builtin.vars', 'lidi_binary_' ~ lidi_side ~ '_path') }}"
+    dest: "{{ lidi_install_prefix }}/lidi-{{ lidi_side }}"
     owner: root
     group: root
     mode: "0755"
-  when: "'lidi_send' in group_names"
-  notify: Restart lidi-send
-
-- name: Copy diode-receive binary
-  ansible.builtin.copy:
-    src: "{{ lidi_binary_receive_path }}"
-    dest: "{{ lidi_install_prefix }}/diode-receive"
-    owner: root
-    group: root
-    mode: "0755"
-  when: "'lidi_receive' in group_names"
-  notify: Restart lidi-receive
+    # checked here again, on what was transferred, before it takes its place
+    validate: >-
+      /bin/sh -c 'echo "{{ lookup('ansible.builtin.vars', 'lidi_binary_' ~ lidi_side ~ '_sha256') | lower }}  $1"
+      | sha256sum --check --status' sh %s

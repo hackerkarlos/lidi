@@ -6,6 +6,7 @@
 lidi_build_packages_debian:
   - build-essential
   - pkg-config
+  - libssl-dev
   - git
   - curl
   - ca-certificates
@@ -13,10 +14,18 @@ lidi_build_packages_debian:
 lidi_build_packages_redhat:
   - "@Development tools"
   - pkgconf-pkg-config
+  - openssl-devel
   - git
   - curl
   - ca-certificates
 
-# Rust toolchain pinned to a known-good version. lidi targets edition 2024,
-# which requires rustc 1.85+. Bump as upstream raises its MSRV.
-lidi_rust_channel: "stable"
+# Run-time package list for lidi_install_method == "binary": OpenSSL 3. The
+# `openssl` package brings the library under whatever name the release gives it.
+lidi_runtime_packages_debian:
+  - openssl
+
+lidi_runtime_packages_redhat:
+  - openssl
+
+# Rust toolchain used for the source build. lidi 3.1 needs 1.96 or later.
+lidi_rust_channel: "1.97"

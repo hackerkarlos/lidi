@@ -1,0 +1,43 @@
+---
+# Restart `lidi_apply_units` unless they were last restarted on the files that
+# are on disk now. The record is written after the restart, so a run that fails
+# in between is made good by the next one. It holds each file's mtime too: a file
+# rewritten back to an earlier content (roll back to 2.1.1, then upgrade) is not
+# what the running process was started on.
+
+- name: Look at the installed files of {{ lidi_apply_name }}
+  ansible.builtin.stat:
+    path: "{{ item }}"
+    checksum_algorithm: sha256
+    get_attributes: false
+    get_mime: false
+  loop: "{{ lidi_apply_files }}"
+  register: lidi_apply_stat
+
+- name: Read what was last applied of {{ lidi_apply_name }}
+  ansible.builtin.slurp:
+    src: "{{ lidi_config_dir }}/{{ lidi_apply_name }}.applied"
+  register: lidi_apply_record
+  failed_when: false
+
+- name: Describe the installed files of {{ lidi_apply_name }}
+  ansible.builtin.set_fact:
+    lidi_apply_wanted: >-
+      {%- for file in lidi_apply_stat.results -%}
+      {{ file.item }} {{ file.stat.checksum | default('absent') }} {{ file.stat.mtime | default(0) }};{%- endfor -%}
+
+- name: Restart what changed of {{ lidi_apply_name }}
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: restarted
+    daemon_reload: true
+  loop: "{{ lidi_apply_units }}"
+  when: lidi_apply_record.content | default('') | b64decode != lidi_apply_wanted
+
+- name: Record what was applied of {{ lidi_apply_name }}
+  ansible.builtin.copy:
+    content: "{{ lidi_apply_wanted }}"
+    dest: "{{ lidi_config_dir }}/{{ lidi_apply_name }}.applied"
+    owner: root
+    group: root
+    mode: "0644"

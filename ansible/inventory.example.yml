@@ -4,24 +4,37 @@
 # Copy to inventory.yml, edit the host blocks, then:
 #   ansible-playbook -i inventory.yml site.yml
 #
-# Host-level vars override group_vars/lidi_send.yml and lidi_receive.yml.
+# Host vars override group_vars/all.yml. Group `vars:` written in this file do
+# not, for the variables that group_vars/all.yml sets.
 
 all:
   children:
     lidi_send:
       hosts:
         diode-low.example.internal:
-          ansible_host: 10.10.0.5
+          ansible_host: 192.0.2.5
+          # The commit of lidi to build, the same on both sides (40 hex digits).
+          lidi_source_version: "0000000000000000000000000000000000000000"
           # Where this sender accepts plaintext TCP from upstream producers.
-          lidi_send_from_tcp: "10.10.0.5:5000"
-          # Where to send the UDP stream — the receiver's --from address.
-          lidi_send_to: "10.20.0.6:6000"
+          lidi_send_from_tcp: "192.0.2.5:5000"
+          # Where to send the UDP stream — the receiver's lidi_receive_from.
+          lidi_send_to: "198.51.100.6:6000"
+          # One-way fiber link: LOW can never ARP for HIGH, so pin HIGH's MAC.
+          # Read it once at the HIGH console: ip link show <fiber-interface>
+          # (see README, "One-way link: static ARP"). Quote the MAC.
+          lidi_receive_mac: "aa:bb:cc:dd:ee:ff"
+          lidi_send_interface: "ens1f0"
+          # lidi_send_static_arp: false   # only for a two-way test link
 
     lidi_receive:
       hosts:
         diode-high.example.internal:
-          ansible_host: 10.20.0.6
-          # Must match the sender's --to.
-          lidi_receive_from: "10.20.0.6:6000"
-          # Where this receiver re-emits the stream on the high side.
-          lidi_receive_to_tcp: "10.20.0.7:7000"
+          ansible_host: 198.51.100.6
+          # Must match the sender's lidi_send_to.
+          lidi_receive_from: "198.51.100.6:6000"
+          # The consumer on the high side; lidi-receive connects to it.
+          lidi_receive_to_tcp: "198.51.100.7:7000"
+          # A HIGH side with no internet access: copy a binary built elsewhere.
+          lidi_install_method: binary
+          lidi_binary_receive_path: /absolute/path/to/lidi-receive
+          lidi_binary_receive_sha256: "0000000000000000000000000000000000000000000000000000000000000000"

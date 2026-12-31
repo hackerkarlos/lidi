@@ -1,0 +1,5 @@
+---
+# The lidi_* variables are the playbook's interface: inventories set them, and the
+# three roles share them. Prefixing each with its role's name would rename them.
+skip_list:
+  - var-naming[no-role-prefix]

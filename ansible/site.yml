@@ -8,12 +8,40 @@
 #   ansible-playbook -i inventory.yml site.yml --limit lidi_send
 #   ansible-playbook -i inventory.yml site.yml --limit lidi_receive
 
+# Every host's settings are checked before anything is changed on any of them.
+- name: Validate the settings of both sides
+  hosts: lidi_send:lidi_receive
+  gather_facts: false
+  become: false
+  any_errors_fatal: true
+  tasks:
+    - name: Validate the shared settings
+      ansible.builtin.import_role:
+        name: lidi_common
+        tasks_from: validate
+    - name: Validate the sender settings
+      ansible.builtin.import_role:
+        name: lidi_send
+        tasks_from: validate
+      when: "'lidi_send' in group_names"
+    - name: Validate the receiver settings
+      ansible.builtin.import_role:
+        name: lidi_receive
+        tasks_from: validate
+      when: "'lidi_receive' in group_names"
+    - name: Compare the two sides
+      ansible.builtin.import_role:
+        name: lidi_common
+        tasks_from: compare
+
 - name: Install lidi (sender side)
   hosts: lidi_send
   become: true
   gather_facts: true
   roles:
     - role: lidi_common
+      vars:
+        lidi_side: send
     - role: lidi_send
 
 - name: Install lidi (receiver side)
@@ -22,4 +50,6 @@
   gather_facts: true
   roles:
     - role: lidi_common
+      vars:
+        lidi_side: receive
     - role: lidi_receive

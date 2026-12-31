@@ -1,0 +1,119 @@
+---
+# Checks of the receiver settings; nothing here touches a target.
+
+- name: Validate receiver sink is configured
+  tags: [validate]
+  ansible.builtin.assert:
+    that:
+      - lidi_receive_from | length > 0
+      - (lidi_receive_to_tcp | length > 0) or (lidi_receive_to_unix | length > 0)
+      - not (lidi_receive_to_tcp | length > 0 and lidi_receive_to_unix | length > 0)
+    fail_msg: >-
+      lidi-receive requires lidi_receive_from and exactly one of
+      lidi_receive_to_tcp or lidi_receive_to_unix.
+    quiet: true
+
+- name: Check the receiver addresses
+  tags: [validate]
+  ansible.builtin.assert:
+    that:
+      - >-
+        lookup('ansible.builtin.vars', item.name) | length == 0
+        or lookup('ansible.builtin.vars', item.name) is match(item.pattern)
+      - >-
+        item.lowest is not defined
+        or lookup('ansible.builtin.vars', item.name) | length == 0
+        or (lookup('ansible.builtin.vars', item.name).split(':') | last | int >= item.lowest
+        and lookup('ansible.builtin.vars', item.name).split(':') | last | int <= 65535)
+    fail_msg: >-
+      {{ item.name }} must be {{ item.form }} (got
+      "{{ lookup('ansible.builtin.vars', item.name) }}"){%
+      if item.lowest is defined %}, port from {{ item.lowest }} to 65535{% endif %}.
+      lidi 3 is IPv4 only.
+    quiet: true
+  vars:
+    lidi_receive_octet: '(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])'
+  loop:
+    - {name: lidi_receive_from, lowest: 1, form: "<IPv4 address or host name>:<port>", pattern: '^[A-Za-z0-9_.-]+:[0-9]{1,5}\Z'}
+    - {name: lidi_receive_to_tcp, lowest: 1, form: "<IPv4 address or host name>:<port>", pattern: '^[A-Za-z0-9_.-]+:[0-9]{1,5}\Z'}
+    - {name: lidi_http_addr, lowest: 1, form: "<IPv4 address>:<port>", pattern: "^({{ lidi_receive_octet }}[.]){3}{{ lidi_receive_octet }}:[0-9]{1,5}\\Z"}
+    - {name: lidi_receive_to_unix, form: "an absolute path", pattern: '^/'}
+  loop_control:
+    label: "{{ item.name }}"
+
+- name: Check lidi_receive_abort_timeout
+  tags: [validate]
+  ansible.builtin.assert:
+    that: lidi_receive_abort_timeout | string is match('^[1-9][0-9]*\Z')
+    fail_msg: >-
+      lidi_receive_abort_timeout must be a whole number of seconds above 0
+      (got "{{ lidi_receive_abort_timeout }}").
+    quiet: true
+
+- name: Check lidi_receive_client_queue_size
+  tags: [validate]
+  ansible.builtin.assert:
+    that: lidi_receive_client_queue_size | string is match('^[1-9][0-9]*\Z')
+    fail_msg: >-
+      lidi_receive_client_queue_size must be a whole number above 0
+      (got "{{ lidi_receive_client_queue_size }}"); an unbounded queue can take
+      all the memory.
+    quiet: true
+
+- name: Check lidi_receive_reset_timeout
+  tags: [validate]
+  ansible.builtin.assert:
+    that: lidi_receive_reset_timeout | string is match('^([1-9][0-9]*)?\Z')
+    fail_msg: >-
+      lidi_receive_reset_timeout must be empty or a whole number of seconds above 0
+      (got "{{ lidi_receive_reset_timeout }}").
+    quiet: true
+
+# A transfer whose start is still held, up to the reset timeout, must not be given up.
+- name: Check that lidi_receive_abort_timeout is above the reset timeout
+  tags: [validate]
+  ansible.builtin.assert:
+    that: lidi_receive_abort_timeout | int > lidi_receive_reset | int
+    fail_msg: >-
+      lidi_receive_abort_timeout ({{ lidi_receive_abort_timeout }}) must be above
+      the reset timeout ({{ lidi_receive_reset }}): lidi_receive_reset_timeout,
+      2 seconds when empty.
+    quiet: true
+  vars:
+    lidi_receive_reset: "{{ lidi_receive_reset_timeout | string | default('2', true) }}"
+
+- name: Check the queue limits
+  tags: [validate]
+  ansible.builtin.assert:
+    that: lookup('ansible.builtin.vars', item) | string is match('^[1-9][0-9]*\Z')
+    fail_msg: >-
+      {{ item }} must be a whole number above 0
+      (got "{{ lookup('ansible.builtin.vars', item) }}"); lidi takes 0 as no limit,
+      and then its memory has none.
+    quiet: true
+  loop:
+    - lidi_receive_max_queued_blocks
+    - lidi_receive_dispatch_queue_size
+    - lidi_receive_clients_queue_size
+
+- name: Check that one transfer can fill its queue
+  tags: [validate]
+  ansible.builtin.assert:
+    that: lidi_receive_max_queued_blocks | int >= lidi_receive_client_queue_size | int
+    fail_msg: >-
+      lidi_receive_max_queued_blocks ({{ lidi_receive_max_queued_blocks }}) must be
+      at least lidi_receive_client_queue_size ({{ lidi_receive_client_queue_size }}),
+      or no transfer can fill its queue.
+    quiet: true
+
+- name: Check the receive buffer size
+  tags: [validate]
+  ansible.builtin.assert:
+    that:
+      - lidi_receive_rmem_bytes | string is match('^[1-9][0-9]*\Z')
+      - lidi_receive_rmem_bytes | int <= 2147483647
+    fail_msg: >-
+      The receive buffer for lidi_mtu, lidi_block_bytes and lidi_repair_pct is
+      {{ lidi_receive_rmem_bytes }} bytes, above the 2147483647 lidi can ask for:
+      use a smaller lidi_block_bytes.
+    quiet: true

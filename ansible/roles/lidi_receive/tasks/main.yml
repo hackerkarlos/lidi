@@ -1,13 +1,5 @@
 ---
-- name: Validate receiver sink is configured
-  ansible.builtin.assert:
-    that:
-      - lidi_receive_from | length > 0
-      - (lidi_receive_to_tcp | length > 0) or (lidi_receive_to_unix | length > 0)
-      - not (lidi_receive_to_tcp | length > 0 and lidi_receive_to_unix | length > 0)
-    fail_msg: >-
-      diode-receive requires lidi_receive_from and exactly one of
-      lidi_receive_to_tcp or lidi_receive_to_unix.
+# The settings were checked by validate.yml, in the first play of site.yml.
 
 - name: Install kernel UDP-buffer sysctl drop-in
   ansible.builtin.template:
@@ -16,17 +8,54 @@
     owner: root
     group: root
     mode: "0644"
-  notify: Reload sysctl
-  when: lidi_receive_apply_sysctl
+  when: lidi_receive_apply_sysctl | bool
 
-- name: Install diode-receive systemd unit
+# Applied here and not in a handler: lidi-receive sizes its socket when it
+# starts. A larger value already in place is left alone.
+- name: Read net.core.rmem_max
+  ansible.builtin.slurp:
+    src: /proc/sys/net/core/rmem_max
+  register: lidi_receive_rmem_max
+  when: lidi_receive_apply_sysctl | bool
+
+# A running lidi-receive keeps its smaller buffer: drop the record of what was
+# applied, before the raise, so that it is restarted below even by a later run.
+- name: Have lidi-receive restarted after a raise
+  ansible.builtin.file:
+    path: "{{ lidi_config_dir }}/lidi-receive.applied"
+    state: absent
+  when:
+    - lidi_receive_apply_sysctl | bool
+    - lidi_receive_rmem_max.content | b64decode | int < lidi_receive_rmem_bytes | int
+
+- name: Raise net.core.rmem_max
+  ansible.builtin.command:
+    cmd: "sysctl -w net.core.rmem_max={{ lidi_receive_rmem_bytes | int }}"
+  changed_when: true
+  when:
+    - lidi_receive_apply_sysctl | bool
+    - lidi_receive_rmem_max.content | b64decode | int < lidi_receive_rmem_bytes | int
+
+- name: Install lidi-receive systemd unit
   ansible.builtin.template:
-    src: diode-receive.service.j2
+    src: lidi-receive.service.j2
     dest: /etc/systemd/system/lidi-receive.service
     owner: root
     group: root
     mode: "0644"
-  notify: Reload and restart lidi-receive
+
+- name: Apply lidi-receive
+  ansible.builtin.import_role:
+    name: lidi_common
+    tasks_from: apply
+  vars:
+    lidi_apply_name: lidi-receive
+    lidi_apply_files:
+      - "{{ lidi_install_prefix }}/lidi-receive"
+      - "{{ lidi_config_dir }}/lidi-receive.toml"
+      - /etc/systemd/system/lidi-receive.service
+    lidi_apply_units:
+      - lidi-receive.service
 
 - name: Enable lidi-receive
   ansible.builtin.systemd:

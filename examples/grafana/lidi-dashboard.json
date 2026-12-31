@@ -2,7 +2,7 @@
   "annotations": {
     "list": []
   },
-  "description": "Sample Grafana dashboard for lidi (https://github.com/ANSSI-FR/lidi). Pairs with Prometheus scraping the /metrics endpoint of each diode side. The `role` label distinguishes send vs. receive panels.",
+  "description": "Sample Grafana dashboard for lidi (https://github.com/ANSSI-FR/lidi). Pairs with Prometheus scraping the /metrics endpoint of each diode side. Where one Prometheus sees only one side, the panels of the other side are empty.",
   "editable": true,
   "fiscalYearStartMonth": 0,
   "graphTooltip": 1,
@@ -89,7 +89,7 @@
       "title": "Heartbeat age (seconds)",
       "id": 4,
       "gridPos": {"x": 6, "y": 8, "w": 6, "h": 5},
-      "description": "Wall-clock seconds since the last heartbeat block was processed. Stays at 0 until the first heartbeat. A growing value on the receive side suggests the sender is unreachable.",
+      "description": "Seconds since lidi-receive got the last heartbeat. Empty until the first one. A growing value means that lidi-send is down or that its packets do not arrive.",
       "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
       "fieldConfig": {
         "defaults": {
@@ -99,7 +99,7 @@
             "steps": [
               {"color": "green", "value": null},
               {"color": "yellow", "value": 15},
-              {"color": "red", "value": 60}
+              {"color": "red", "value": 30}
             ]
           },
           "noValue": "n/a"
@@ -173,6 +173,108 @@
               "mtu": "mtu"
             }
           }
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Blocks lost or not decoded (per 5m)",
+      "id": 7,
+      "gridPos": {"x": 0, "y": 19, "w": 12, "h": 8},
+      "description": "Receive side. Alert LidiBlocksLost. A block lost just before the link goes idle shows only as an aborted transfer.",
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {"lineWidth": 2, "fillOpacity": 30}
+        }
+      },
+      "options": {"legend": {"showLegend": true, "displayMode": "table", "placement": "bottom"}},
+      "targets": [
+        {
+          "expr": "increase(lidi_receive_blocks_lost[5m])",
+          "legendFormat": "lost ({{instance}})",
+          "refId": "A"
+        },
+        {
+          "expr": "increase(lidi_receive_blocks_decode_failed[5m])",
+          "legendFormat": "decode failed ({{instance}})",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Aborted transfers (per 15m)",
+      "id": 8,
+      "gridPos": {"x": 12, "y": 19, "w": 12, "h": 8},
+      "description": "Alert LidiTransfersAborted. On the receive side an aborted transfer is data that the consumer did not get.",
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {"lineWidth": 2, "fillOpacity": 30}
+        }
+      },
+      "options": {"legend": {"showLegend": true, "displayMode": "table", "placement": "bottom"}},
+      "targets": [
+        {
+          "expr": "increase(lidi_transfers_total{result=\"aborted\"}[15m])",
+          "legendFormat": "{{role}} ({{instance}})",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "UDP send errors (per 5m)",
+      "id": 9,
+      "gridPos": {"x": 0, "y": 27, "w": 12, "h": 8},
+      "description": "Send side. Alert LidiSendErrors.",
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {"lineWidth": 2, "fillOpacity": 30}
+        }
+      },
+      "options": {"legend": {"showLegend": true, "displayMode": "table", "placement": "bottom"}},
+      "targets": [
+        {
+          "expr": "increase(lidi_error_udp_packets[5m])",
+          "legendFormat": "{{instance}}",
+          "refId": "A"
+        }
+      ]
+    },
+    {
+      "type": "timeseries",
+      "title": "Malformed datagrams and full client queues (per 5m)",
+      "id": 10,
+      "gridPos": {"x": 12, "y": 27, "w": 12, "h": 8},
+      "description": "Receive side. Alerts LidiMalformedPackets and LidiClientQueueFull.",
+      "datasource": {"type": "prometheus", "uid": "${DS_PROMETHEUS}"},
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {"lineWidth": 2, "fillOpacity": 30}
+        }
+      },
+      "options": {"legend": {"showLegend": true, "displayMode": "table", "placement": "bottom"}},
+      "targets": [
+        {
+          "expr": "increase(lidi_receive_packets_malformed[5m])",
+          "legendFormat": "malformed ({{instance}})",
+          "refId": "A"
+        },
+        {
+          "expr": "increase(lidi_receive_client_queue_full[5m])",
+          "legendFormat": "queue full ({{instance}})",
+          "refId": "B"
         }
       ]
     }

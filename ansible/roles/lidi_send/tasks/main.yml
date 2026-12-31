@@ -1,21 +1,130 @@
 ---
-- name: Validate sender data source is configured
-  ansible.builtin.assert:
-    that:
-      - (lidi_send_from_tcp | length > 0) or (lidi_send_from_unix | length > 0)
-      - lidi_send_to | length > 0
-    fail_msg: >-
-      diode-send requires lidi_send_to and at least one of
-      lidi_send_from_tcp or lidi_send_from_unix.
+# The settings were checked by validate.yml, in the first play of site.yml.
 
-- name: Install diode-send systemd unit
+- name: Look for neighbour units from an earlier run
+  ansible.builtin.stat:
+    path: "/etc/systemd/system/{{ item }}"
+  loop: "{{ lidi_send_neigh_units }}"
+  register: lidi_send_neigh_unit_stat
+
+- name: Detect pending changes to the neighbour unit
   ansible.builtin.template:
-    src: diode-send.service.j2
+    src: lidi-static-neigh.service.j2
+    dest: /etc/systemd/system/lidi-static-neigh.service
+    owner: root
+    group: root
+    mode: "0644"
+  check_mode: true
+  register: lidi_send_neigh_unit_check
+  when:
+    - lidi_send_static_arp | bool
+    - lidi_send_neigh_unit_stat.results[0].stat.exists
+
+# ExecStop deletes the entry using the unit as currently loaded, so stop the
+# old unit (and the timer that would re-add the old entry) before the template
+# changes the IP or interface. They are started again below.
+- name: Stop the old neighbour unit before it changes
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    state: stopped
+  loop:
+    - lidi-static-neigh-refresh.timer
+    - lidi-static-neigh.service
+  when:
+    - lidi_send_static_arp | bool
+    - lidi_send_neigh_unit_stat.results[0].stat.exists
+    - lidi_send_neigh_unit_check is changed
+
+- name: Install static neighbour unit for the receiver
+  ansible.builtin.template:
+    src: lidi-static-neigh.service.j2
+    dest: /etc/systemd/system/lidi-static-neigh.service
+    owner: root
+    group: root
+    mode: "0644"
+  when: lidi_send_static_arp | bool
+
+- name: Install neighbour refresh service and timer
+  ansible.builtin.template:
+    src: "{{ item }}.j2"
+    dest: "/etc/systemd/system/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - lidi-static-neigh-refresh.service
+    - lidi-static-neigh-refresh.timer
+  when: lidi_send_static_arp | bool
+
+- name: Stop and disable neighbour units (static ARP turned off)
+  ansible.builtin.systemd:
+    name: "{{ item.item }}"
+    enabled: false
+    state: stopped
+  loop: "{{ lidi_send_neigh_unit_stat.results | reverse | list }}"
+  when:
+    - not (lidi_send_static_arp | bool)
+    - item.stat.exists
+
+- name: Remove neighbour units (static ARP turned off)
+  ansible.builtin.file:
+    path: "/etc/systemd/system/{{ item }}"
+    state: absent
+  loop: "{{ lidi_send_neigh_units }}"
+  when: not (lidi_send_static_arp | bool)
+
+- name: Forget the neighbour units (static ARP turned off)
+  ansible.builtin.file:
+    path: "{{ lidi_config_dir }}/lidi-send-neigh.applied"
+    state: absent
+  when: not (lidi_send_static_arp | bool)
+
+- name: Install lidi-send systemd unit
+  ansible.builtin.template:
+    src: lidi-send.service.j2
     dest: /etc/systemd/system/lidi-send.service
     owner: root
     group: root
     mode: "0644"
-  notify: Reload and restart lidi-send
+
+# All unit files are on disk now. The neighbour unit comes first: the new entry
+# must be in place before lidi-send's ExecStartPre checks for it.
+- name: Apply the neighbour units
+  ansible.builtin.import_role:
+    name: lidi_common
+    tasks_from: apply
+  vars:
+    lidi_apply_name: lidi-send-neigh
+    lidi_apply_files: >-
+      {{ lidi_send_neigh_units | map('regex_replace', '^', '/etc/systemd/system/') | list }}
+    lidi_apply_units:
+      - lidi-static-neigh.service
+      - lidi-static-neigh-refresh.timer
+  when: lidi_send_static_arp | bool
+
+- name: Apply lidi-send
+  ansible.builtin.import_role:
+    name: lidi_common
+    tasks_from: apply
+  vars:
+    lidi_apply_name: lidi-send
+    lidi_apply_files:
+      - "{{ lidi_install_prefix }}/lidi-send"
+      - "{{ lidi_config_dir }}/lidi-send.toml"
+      - /etc/systemd/system/lidi-send.service
+    lidi_apply_units:
+      - lidi-send.service
+
+- name: Enable neighbour unit and refresh timer
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+    daemon_reload: true
+    state: started
+  loop:
+    - lidi-static-neigh.service
+    - lidi-static-neigh-refresh.timer
+  when: lidi_send_static_arp | bool
 
 - name: Enable lidi-send
   ansible.builtin.systemd:
@@ -23,3 +132,30 @@
     enabled: true
     daemon_reload: true
     state: started
+
+- name: Read the neighbour entry for the receiver
+  ansible.builtin.command:
+    argv:
+      - ip
+      - "{{ lidi_send_neigh_family }}"
+      - neigh
+      - show
+      - "{{ lidi_send_neigh_ip }}"
+      - dev
+      - "{{ lidi_send_interface }}"
+  register: lidi_send_neigh_state
+  changed_when: false
+  failed_when: false
+  when: lidi_send_static_arp | bool
+
+# The kernel drops permanent entries when the interface goes down. The timer
+# restores them within a minute; this makes a playbook re-run do it at once.
+- name: Restore the neighbour entry when it is missing
+  ansible.builtin.systemd:
+    name: lidi-static-neigh.service
+    state: restarted
+  when:
+    - lidi_send_static_arp | bool
+    - >-
+      lidi_send_neigh_state.stdout
+      is not search('lladdr ' ~ lidi_send_neigh_mac ~ ' .*PERMANENT')

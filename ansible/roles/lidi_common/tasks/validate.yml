@@ -1,0 +1,252 @@
+---
+# Checks of the settings shared by both sides. Nothing here changes a target, so
+# that a rejected setting leaves every host as it was.
+
+- name: Reject removed variables
+  tags: [validate]
+  ansible.builtin.assert:
+    that: q('ansible.builtin.varnames', item.pattern) | length == 0
+    fail_msg: >-
+      {{ q('ansible.builtin.varnames', item.pattern) | join(', ') }} was removed: {{ item.instead }}.
+      Delete it from your inventory.
+    quiet: true
+  loop:
+    - pattern: '^lidi_batch$'
+      instead: lidi 3 has no batch size setting
+    - pattern: '^lidi_log_file$'
+      instead: the logs go to journald (journalctl -u lidi-send or -u lidi-receive)
+    - pattern: '^lidi_\w*_threads$'
+      instead: lidi 3 sizes its threads from lidi_max_clients and the UDP ports
+    - pattern: '^lidi_\w*_cpu_affinity$'
+      instead: use a systemd drop-in with CPUAffinity= if you need it
+    - pattern: '^lidi_receive_udp_buffer_bytes$'
+      instead: >-
+        the buffer is computed from lidi_mtu, lidi_block_bytes and lidi_repair_pct;
+        a host that manages net.core.rmem_max itself sets lidi_receive_apply_sysctl: false
+    - pattern: '^lidi_receive_min_repair$'
+      instead: use lidi_repair_pct, the same on both sides
+    - pattern: '^lidi_send_heartbeat$'
+      instead: use lidi_heartbeat_secs, the same on both sides
+    - pattern: '^lidi_receive_heartbeat$'
+      instead: use lidi_heartbeat_secs, the same on both sides
+  loop_control:
+    label: "{{ item.pattern }}"
+
+- name: Check the link parameters
+  tags: [validate]
+  ansible.builtin.assert:
+    that: >-
+      lookup('ansible.builtin.vars', item.name) | string is match('^[0-9]+\Z')
+      and lookup('ansible.builtin.vars', item.name) | int >= item.min
+      and lookup('ansible.builtin.vars', item.name) | int <= item.max
+    fail_msg: >-
+      {{ item.name }} must be a whole number from {{ item.min }} to {{ item.max }}
+      (got "{{ lookup('ansible.builtin.vars', item.name) }}").
+      Remove your setting to get the default.
+    quiet: true
+  loop:
+    - {name: lidi_mtu, min: 1280, max: 9000}
+    - {name: lidi_block_bytes, min: 1, max: 100000000}
+    - {name: lidi_repair_pct, min: 0, max: 99}
+    - {name: lidi_max_clients, min: 1, max: 65535}
+    - {name: lidi_heartbeat_secs, min: 0, max: 86400}
+  loop_control:
+    label: "{{ item.name }}"
+
+# A RaptorQ symbol is the MTU less 34 bytes of headers, rounded down to 8. With S
+# bytes in a symbol, lidi-receive always detects another block size on the other
+# side only while a block holds at most S + 1 of them (see SECURITY.md).
+- name: Check that lidi_block_bytes suits lidi_mtu
+  tags: [validate]
+  ansible.builtin.assert:
+    that:
+      - lidi_block_bytes | int >= (lidi_mtu | int - 34) // 8 * 8
+      - lidi_block_bytes | int // lidi_common_symbol | int <= lidi_common_symbol | int + 1
+    fail_msg: >-
+      lidi_block_bytes ({{ lidi_block_bytes }}) must hold from 1 to
+      {{ lidi_common_symbol | int + 1 }} packets of {{ lidi_common_symbol }} bytes:
+      at most {{ (lidi_common_symbol | int + 2) * lidi_common_symbol | int - 1 }}
+      bytes at this lidi_mtu. Only up to that size is a different block size on the
+      other side always detected.
+    quiet: true
+  vars:
+    lidi_common_symbol: "{{ (lidi_mtu | int - 34) // 8 * 8 }}"
+
+- name: Check the install method
+  tags: [validate]
+  ansible.builtin.assert:
+    that: lidi_install_method in ['source', 'binary']
+    fail_msg: >-
+      lidi_install_method must be "source" or "binary" (got "{{ lidi_install_method }}").
+    quiet: true
+
+- name: Check the commit to build
+  tags: [validate]
+  ansible.builtin.assert:
+    that: lidi_source_version | default('') | string is match('^[0-9a-f]{40}\Z')
+    fail_msg: >-
+      lidi_source_version must be a full 40-hex commit of lidi_source_repo
+      (got "{{ lidi_source_version | default('nothing') }}"). A branch or tag can
+      move, and both sides must run the same code.
+    quiet: true
+  when: lidi_install_method == "source"
+
+- name: Check the pre-built binaries
+  when: lidi_install_method == "binary"
+  tags: [validate]
+  block:
+    - name: Check the binary paths and checksums are set
+      ansible.builtin.assert:
+        that:
+          - lookup('ansible.builtin.vars', 'lidi_binary_' ~ item ~ '_path') | length > 0
+          - >-
+            lookup('ansible.builtin.vars', 'lidi_binary_' ~ item ~ '_sha256')
+            | string is match('^[0-9A-Fa-f]{64}\Z')
+        fail_msg: >-
+          lidi_install_method=binary requires lidi_binary_{{ item }}_path (lidi-{{ item }}
+          on the Ansible control node) and lidi_binary_{{ item }}_sha256 (its SHA-256).
+        quiet: true
+      loop: "{{ group_names | intersect(['lidi_send', 'lidi_receive']) | map('regex_replace', '^lidi_', '') }}"
+
+    - name: Read the checksums of the binaries
+      ansible.builtin.stat:
+        path: "{{ lookup('ansible.builtin.vars', 'lidi_binary_' ~ item ~ '_path') }}"
+        checksum_algorithm: sha256
+        get_attributes: false
+        get_mime: false
+      delegate_to: localhost
+      become: false
+      check_mode: false
+      register: lidi_common_binaries
+      loop: "{{ group_names | intersect(['lidi_send', 'lidi_receive']) | map('regex_replace', '^lidi_', '') }}"
+
+    - name: Check the checksums of the binaries
+      ansible.builtin.assert:
+        that: >-
+          item.stat.checksum | default('')
+          == lookup('ansible.builtin.vars', 'lidi_binary_' ~ item.item ~ '_sha256') | lower
+        fail_msg: >-
+          lidi_binary_{{ item.item }}_sha256 does not match
+          {{ lookup('ansible.builtin.vars', 'lidi_binary_' ~ item.item ~ '_path') }}
+          (SHA-256 {{ item.stat.checksum | default('none: no such file') }}).
+        quiet: true
+      loop: "{{ lidi_common_binaries.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+# Root installs what source mode builds, so who builds and where is fixed in
+# vars/main.yml. hostvars holds what the inventory and -e set, not role vars.
+- name: Reject settings of the fixed build account and paths
+  tags: [validate]
+  ansible.builtin.assert:
+    that: item not in hostvars[inventory_hostname]
+    fail_msg: >-
+      {{ item }} is not a setting: source mode builds as lidi-build in
+      /var/lib/lidi-build. Delete it from your inventory.
+    quiet: true
+  loop: [lidi_build_user, lidi_build_group, lidi_build_home, lidi_source_dir]
+
+# root would own, and so pass for its own, any system directory.
+- name: Check that the service is not root
+  tags: [validate]
+  ansible.builtin.assert:
+    that: lidi_user != 'root'
+    fail_msg: lidi_user must not be root.
+    quiet: true
+
+- name: Check that the service is not the build account
+  tags: [validate]
+  ansible.builtin.assert:
+    that:
+      - lidi_user != lidi_build_user
+      - lidi_group != lidi_build_group
+    fail_msg: lidi_user must not be lidi-build, nor lidi_group.
+    quiet: true
+
+# One spelling for each directory, so that the comparisons below can be trusted:
+# absolute, no empty, "." or ".." component, no trailing slash.
+- name: Check that the paths are written plainly
+  tags: [validate]
+  ansible.builtin.assert:
+    that: >-
+      lidi_common_path | length == 0
+      or lidi_common_path is match('^(/(?![.][.]?(/|$))[^/]+)+\Z')
+    fail_msg: >-
+      {{ item }} must be written plainly: absolute, with no empty, "." or ".."
+      part and no trailing slash (got "{{ lidi_common_path }}").
+    quiet: true
+  vars:
+    lidi_common_path: "{{ lookup('ansible.builtin.vars', item, default='') }}"
+  loop: [lidi_home, lidi_send_from_unix, lidi_receive_to_unix]
+
+- name: Check that lidi_home is apart from the build home
+  tags: [validate]
+  ansible.builtin.assert:
+    that:
+      - not ((lidi_home ~ '/') is match((lidi_build_home ~ '/') | regex_escape))
+      - not ((lidi_build_home ~ '/') is match((lidi_home ~ '/') | regex_escape))
+    fail_msg: >-
+      lidi_home must be apart from {{ lidi_build_home }}: not that directory, not
+      above it and not below it (got "{{ lidi_home }}").
+    quiet: true
+
+# The unit of a service with a Unix socket may write to the socket's directory.
+- name: Check the directory of the Unix sockets
+  tags: [validate]
+  ansible.builtin.assert:
+    that: >-
+      lidi_common_socket | length == 0
+      or (lidi_common_socket | dirname not in lidi_common_shared_dirs
+      and lidi_common_socket | dirname is not match('^/(etc|usr|boot|dev|proc|sys)(/|$)'))
+    fail_msg: >-
+      {{ item }} must be in a directory of its own, such as /run/lidi/, not
+      directly in /, lidi_home or a system directory (got "{{ lidi_common_socket }}").
+    quiet: true
+  vars:
+    lidi_common_socket: "{{ lookup('ansible.builtin.vars', item, default='') }}"
+    lidi_common_shared_dirs:
+      - /
+      - "{{ lidi_home }}"
+      - /bin
+      - /home
+      - /lib
+      - /opt
+      - /root
+      - /run
+      - /sbin
+      - /srv
+      - /tmp
+      - /var
+      - /var/lib
+      - /var/run
+      - /var/tmp
+  loop: [lidi_send_from_unix, lidi_receive_to_unix]
+
+# The user and file tasks give lidi_home the owner and mode of the service, and a
+# symlink would pass them on to what it points to.
+- name: Look at lidi_home on the target
+  tags: [validate]
+  ansible.builtin.stat:
+    path: "{{ lidi_home }}"
+    follow: false
+    get_checksum: false
+    get_mime: false
+    get_attributes: false
+  become: true
+  register: lidi_common_home
+
+- name: Check that lidi_home is new or lidi's own directory
+  tags: [validate]
+  ansible.builtin.assert:
+    that: >-
+      not lidi_common_home.stat.exists
+      or (lidi_common_home.stat.isdir
+      and lidi_common_home.stat.pw_name | default('') == lidi_user
+      and lidi_common_home.stat.uid != 0)
+    fail_msg: >-
+      lidi_home must be a directory of lidi's own, not a symlink (got
+      "{{ lidi_home }}": {{ 'a symlink' if lidi_common_home.stat.islnk | default(false)
+      else 'owned by ' ~ lidi_common_home.stat.pw_name | default('an unknown user') }}).
+      The play would give it the owner and mode of the service. Use a new
+      directory, or, if this one is only lidi's, chown it to {{ lidi_user }}.
+    quiet: true

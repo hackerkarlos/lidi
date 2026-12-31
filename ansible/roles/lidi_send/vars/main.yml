@@ -1,0 +1,14 @@
+---
+# Derived from lidi_send_to (<ip>:<port>). Not meant to be overridden.
+lidi_send_neigh_ip: "{{ lidi_send_to | regex_replace(':[0-9]+$', '') }}"
+lidi_send_neigh_family: "-4"
+lidi_send_neigh_mac: "{{ lidi_receive_mac | string | lower }}"
+# systemd escapes '-' in device unit names as \x2d.
+lidi_send_neigh_device_unit: >-
+  sys-subsystem-net-devices-{{ lidi_send_interface | replace('-', '\x2d') }}.device
+# Units that exist only while lidi_send_static_arp is on (timer first so
+# stopping them in reverse order stops the timer before the service).
+lidi_send_neigh_units:
+  - lidi-static-neigh.service
+  - lidi-static-neigh-refresh.service
+  - lidi-static-neigh-refresh.timer

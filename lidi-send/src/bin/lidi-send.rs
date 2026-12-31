@@ -1,0 +1,378 @@
+use lidi_command_utils::config;
+#[cfg(feature = "from-tls")]
+use lidi_command_utils::tls;
+use lidi_protocol as protocol;
+use lidi_send as send;
+#[cfg(any(feature = "from-tcp", feature = "from-tls"))]
+use std::net;
+use std::{
+    io::{self, Read},
+    process, sync, thread,
+};
+#[cfg(feature = "from-unix")]
+use std::{os::unix, path};
+
+/// Pause after a failed accept: an error such as too many open files lasts a while.
+#[cfg(any(feature = "from-tcp", feature = "from-tls", feature = "from-unix"))]
+const ACCEPT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+
+enum Client {
+    #[cfg(feature = "from-tcp")]
+    Tcp(net::TcpStream),
+    #[cfg(feature = "from-tls")]
+    Tls(tls::TcpStream),
+    #[cfg(feature = "from-unix")]
+    Unix(unix::net::UnixStream),
+}
+
+impl Read for Client {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, io::Error> {
+        match self {
+            #[cfg(feature = "from-tcp")]
+            Self::Tcp(stream) => stream.read(buf),
+            #[cfg(feature = "from-tls")]
+            Self::Tls(stream) => stream.read(buf),
+            #[cfg(feature = "from-unix")]
+            Self::Unix(stream) => stream.read(buf),
+        }
+    }
+}
+
+#[cfg(feature = "from-tcp")]
+fn tcp_listener_loop(
+    listener: &net::TcpListener,
+    sender: &send::Sender<Client>,
+    endpoint_id: protocol::EndpointId,
+    endpoint_options: config::EndpointOptions,
+) {
+    for client in listener.incoming() {
+        match client {
+            Err(e) => {
+                log::error!("failed to accept TCP client: {e}");
+                thread::sleep(ACCEPT_RETRY_DELAY);
+            }
+            Ok(stream) => {
+                if let Err(e) =
+                    sender.new_client(endpoint_id, endpoint_options, Client::Tcp(stream))
+                {
+                    log::error!("failed to send TCP client to connect queue: {e}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "from-tcp")]
+fn tcp_listener_start<'a>(
+    scope: &'a thread::Scope<'a, '_>,
+    sender: sync::Arc<send::Sender<Client>>,
+    endpoint_id: protocol::EndpointId,
+    endpoint_options: config::EndpointOptions,
+    from_tcp: &net::SocketAddr,
+) -> Result<(), io::Error> {
+    let listener = net::TcpListener::bind(from_tcp)?;
+
+    log::info!("endpoint {endpoint_id} accepts TCP clients on {from_tcp} ({endpoint_options})");
+    #[cfg(not(feature = "hash"))]
+    if endpoint_options.hash {
+        log::warn!("hash was not enabled at compilation, ignoring this parameter");
+    }
+
+    thread::Builder::new()
+        .name(format!("endpoint_{endpoint_id}"))
+        .spawn_scoped(scope, move || {
+            tcp_listener_loop(&listener, &sender, endpoint_id, endpoint_options);
+        })
+        .expect("thread spawn");
+
+    Ok(())
+}
+
+#[cfg(feature = "from-tls")]
+fn tls_listener_loop(
+    listener: &tls::TcpListener,
+    sender: &send::Sender<Client>,
+    endpoint_id: protocol::EndpointId,
+    endpoint_options: config::EndpointOptions,
+) {
+    loop {
+        match listener.accept() {
+            Err(e) => {
+                log::error!("failed to accept TCP(TLS) client: {e}");
+                thread::sleep(ACCEPT_RETRY_DELAY);
+            }
+            Ok(client) => match client {
+                Err(e) => {
+                    log::error!("failed to accept TLS client: {e}");
+                }
+                Ok((stream, client_addr)) => {
+                    if let Err(e) =
+                        sender.new_client(endpoint_id, endpoint_options, Client::Tls(stream))
+                    {
+                        log::error!(
+                            "failed to send TLS client {client_addr} to connect queue: {e}"
+                        );
+                    }
+                }
+            },
+        }
+    }
+}
+
+#[cfg(feature = "from-tls")]
+fn tls_listener_start<'a>(
+    scope: &'a thread::Scope<'a, '_>,
+    sender: sync::Arc<send::Sender<Client>>,
+    endpoint_id: protocol::EndpointId,
+    endpoint_options: config::EndpointOptions,
+    from_tls: &net::SocketAddr,
+) -> Result<(), lidi_send::Error> {
+    let listener = tls::TcpListener::bind(sender.tls(), from_tls)?;
+
+    log::info!("endpoint {endpoint_id} accepts TLS clients on {from_tls} ({endpoint_options})");
+
+    #[cfg(not(feature = "hash"))]
+    if endpoint_options.hash {
+        log::warn!("hash was not enabled at compilation, ignoring this parameter");
+    }
+
+    thread::Builder::new()
+        .name(format!("endpoint_{endpoint_id}"))
+        .spawn_scoped(scope, move || {
+            tls_listener_loop(&listener, &sender, endpoint_id, endpoint_options);
+        })
+        .expect("thread spawn");
+
+    Ok(())
+}
+
+#[cfg(feature = "from-unix")]
+fn unix_listener_loop(
+    listener: &unix::net::UnixListener,
+    sender: &send::Sender<Client>,
+    endpoint_id: protocol::EndpointId,
+    endpoint_options: config::EndpointOptions,
+) {
+    for client in listener.incoming() {
+        match client {
+            Err(e) => {
+                log::error!("failed to accept client: {e}");
+                thread::sleep(ACCEPT_RETRY_DELAY);
+            }
+            Ok(stream) => {
+                if let Err(e) =
+                    sender.new_client(endpoint_id, endpoint_options, Client::Unix(stream))
+                {
+                    log::error!("failed to send Unix client to connect queue: {e}");
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "from-unix")]
+fn unix_listener_start<'a>(
+    scope: &'a thread::Scope<'a, '_>,
+    sender: sync::Arc<send::Sender<Client>>,
+    endpoint_id: protocol::EndpointId,
+    endpoint_options: config::EndpointOptions,
+    from_unix: &path::PathBuf,
+) -> Result<(), io::Error> {
+    let listener = unix::net::UnixListener::bind(from_unix)?;
+
+    log::info!(
+        "endpoint {endpoint_id} accepts Unix clients on {} ({endpoint_options})",
+        from_unix.display()
+    );
+
+    #[cfg(not(feature = "hash"))]
+    if endpoint_options.hash {
+        log::warn!("hash was not enabled at compilation, ignoring this parameter");
+    }
+
+    thread::Builder::new()
+        .name(format!("endpoint_{endpoint_id}"))
+        .spawn_scoped(scope, move || {
+            unix_listener_loop(&listener, &sender, endpoint_id, endpoint_options);
+        })
+        .expect("thread spawn");
+
+    Ok(())
+}
+
+/// Removes a stale Unix domain socket file left over from a previous run so
+/// that a listener can re-bind the path.
+///
+/// # Errors
+///
+/// Will return `Err` if `path` exists but is not a socket (refuses to delete
+/// unrelated user files), or if removing the stale socket fails.
+#[cfg(feature = "from-unix")]
+fn remove_stale_unix_socket(path: &path::Path) -> Result<(), io::Error> {
+    use std::os::unix::fs::FileTypeExt;
+
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
+
+    if !metadata.file_type().is_socket() {
+        return Err(io::Error::other(format!(
+            "'{}' already exists and is not a socket, refusing to delete it",
+            path.display()
+        )));
+    }
+
+    std::fs::remove_file(path)
+}
+
+#[allow(clippy::too_many_lines)]
+fn main() {
+    let config = match lidi_command_utils::command_arguments(
+        lidi_command_utils::Role::Send,
+        false,
+        true,
+        true,
+    ) {
+        Ok(config) => config,
+        Err(e) => {
+            eprintln!("{e}");
+            process::exit(1);
+        }
+    };
+
+    let config = config::SendConfig::from(config);
+
+    log::info!(
+        "using {} as global allocator",
+        lidi_command_utils::ALLOCATOR_NAME
+    );
+
+    // Validate that at least one endpoint is configured
+    if config.send.from().is_empty() {
+        log::error!(
+            "configuration error: at least one 'from' endpoint must be configured in [send] section"
+        );
+        process::exit(1);
+    }
+
+    // Validate max_clients is greater than 0
+    if config.common.max_clients() == 0 {
+        eprintln!("configuration error: max_clients must be greater than 0 (got 0)");
+        process::exit(1);
+    }
+
+    // Validate MTU minimum (1280 is IPv6 minimum)
+    let mtu = config.common.mtu();
+    if mtu < 1280 {
+        log::error!("configuration error: MTU must be at least 1280 bytes (got {mtu})");
+        process::exit(1);
+    }
+
+    let raptorq = match protocol::RaptorQ::new(
+        config.common.mtu(),
+        config.common.block(),
+        config.common.repair(),
+    ) {
+        Ok(raptorq) => raptorq,
+        Err(e) => {
+            log::error!("{e}");
+            process::exit(1);
+        }
+    };
+
+    let sender = match send::Sender::new(&config, raptorq) {
+        Ok(sender) => sender,
+        Err(e) => {
+            log::error!("{e}");
+            process::exit(1);
+        }
+    };
+
+    let sender = sync::Arc::new(sender);
+
+    thread::scope(|scope| {
+        for (endpoint_id, from) in config.send.from().into_iter().enumerate() {
+            let lsender = sender.clone();
+
+            let endpoint_id = match u16::try_from(endpoint_id) {
+                Ok(endpoint) => protocol::EndpointId::new(endpoint),
+                Err(e) => {
+                    log::error!("too many endpoints: {e}");
+                    process::exit(1);
+                }
+            };
+
+            match from {
+                lidi_command_utils::config::Endpoint::Tcp { address, options } => {
+                    #[cfg(not(feature = "from-tcp"))]
+                    {
+                        let _ = address;
+                        let _ = options;
+                        log::error!("TCP endpoint not available (was not enabled at compilation)");
+                        process::exit(1);
+                    }
+                    #[cfg(feature = "from-tcp")]
+                    {
+                        if let Err(e) =
+                            tcp_listener_start(scope, lsender, endpoint_id, options, &address)
+                        {
+                            log::error!("failed to bind TCP {address}: {e}");
+                            process::exit(1);
+                        }
+                    }
+                }
+                lidi_command_utils::config::Endpoint::Tls { address, options } => {
+                    #[cfg(not(feature = "from-tls"))]
+                    {
+                        let _ = address;
+                        let _ = options;
+                        log::error!("TLS endpoint not available (was not enabled at compilation)");
+                        process::exit(1);
+                    }
+                    #[cfg(feature = "from-tls")]
+                    {
+                        if let Err(e) =
+                            tls_listener_start(scope, lsender, endpoint_id, options, &address)
+                        {
+                            log::error!("failed to bind TLS {address}: {e}");
+                            process::exit(1);
+                        }
+                    }
+                }
+                lidi_command_utils::config::Endpoint::Unix { path, options } => {
+                    #[cfg(not(feature = "from-unix"))]
+                    {
+                        let _ = path;
+                        let _ = options;
+                        log::error!("Unix endpoint not available (was not enabled at compilation)");
+                        process::exit(1);
+                    }
+                    #[cfg(feature = "from-unix")]
+                    {
+                        if let Err(e) = remove_stale_unix_socket(&path) {
+                            log::error!(
+                                "Unix socket path '{}' already exists and cannot be deleted: {e}",
+                                path.display()
+                            );
+                            process::exit(1);
+                        }
+
+                        if let Err(e) =
+                            unix_listener_start(scope, lsender, endpoint_id, options, &path)
+                        {
+                            log::error!("failed to bind Unix {}: {e}", path.display());
+                            process::exit(1);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Err(e) = sender.start(scope) {
+            log::error!("failed to start diode sender: {e}");
+            process::exit(1);
+        }
+    });
+}

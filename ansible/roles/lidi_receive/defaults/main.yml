@@ -1,25 +1,21 @@
 ---
-# diode-receive specifics. At minimum, override lidi_receive_from and
+# lidi-receive specifics. At minimum, override lidi_receive_from and
 # lidi_receive_to_tcp (or lidi_receive_to_unix) in your inventory.
 
-lidi_receive_from: ""            # required: <ip>:<port> matching sender's --to
+lidi_receive_from: ""            # required: <ip>:<port> matching sender's lidi_send_to
 lidi_receive_to_tcp: ""          # required if lidi_receive_to_unix is empty
 lidi_receive_to_unix: ""         # required if lidi_receive_to_tcp is empty
 
-lidi_receive_decode_threads: ""  # --decode-threads
-lidi_receive_cpu_affinity: false # --cpu-affinity
-lidi_receive_heartbeat: ""       # --heartbeat (seconds)
-lidi_receive_min_repair: ""      # --min-repair
-lidi_receive_reset_timeout: ""   # --reset-timeout
-lidi_receive_abort_timeout: ""   # --abort-timeout (0 disables)
-lidi_receive_hash: false         # --hash
-lidi_receive_flush: false        # --flush
+lidi_receive_abort_timeout: 60   # seconds; see README before lowering
+lidi_receive_client_queue_size: 1024   # blocks of one transfer; see README (memory)
+lidi_receive_max_queued_blocks: 3200   # blocks of all transfers together
+lidi_receive_dispatch_queue_size: 128  # decoded blocks not yet dispatched
+lidi_receive_clients_queue_size: 256   # transfers that wait for a worker
+lidi_receive_reset_timeout: ""   # seconds, empty = lidi's default (2)
+lidi_receive_hash: false
+lidi_receive_flush: false
 
 # --- Kernel tuning ---------------------------------------------------------
-# UDP receive buffers are sized for 127 RaptorQ blocks worth of packets:
-#   MTU * packets_per_block * 127
-# For lidi defaults (MTU=1500, packets_per_block=512) → 97_536_000 bytes.
-# Override only if you know your block geometry differs.
-
+# net.core.rmem_max is computed from lidi_mtu, lidi_block_bytes and
+# lidi_repair_pct. Set false where the host manages it itself.
 lidi_receive_apply_sysctl: true
-lidi_receive_udp_buffer_bytes: 97536000

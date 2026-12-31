@@ -1,0 +1,436 @@
+//! Sender functions module
+//!
+//! Several threads are used to form a pipeline for the data to be prepared before sending it over
+//! UDP. Each worker is run with the `start` function of a submodule of this crate ([`crate`]).
+//! Data pass through the workers pipelines via [`crossbeam_channel`] bounded channels.
+//!
+//! Here follows a simplified representation of the workers pipeline:
+//!
+//! ```text
+//!             ----------             ---------             -----------
+//! listeners --| client |-> clients --| block |-> encode --| packets |-> udp
+//!             ----------             ---------             -----------
+//! ```
+//!
+//! Notes:
+//! - listeners threads are spawned from the binary and not the library crate,
+//! - the heartbeat worker has been omitted from the representation for readability,
+//! - there are `max_clients` clients workers (spawned as `client_<n>` threads running
+//!   `server::start`) running in parallel,
+//! - there is one `encode` worker and one `udp` worker per configured UDP port.
+
+#[cfg(not(any(feature = "send-native", feature = "send-msg", feature = "send-mmsg")))]
+compile_error!("at least one of send-native, send-msg, or send-mmsg features must be enabled");
+
+#[cfg(feature = "from-tls")]
+use lidi_command_utils::tls;
+use lidi_command_utils::{config, fatal};
+use lidi_protocol as protocol;
+use rand::TryRng;
+#[cfg(any(feature = "heartbeat", feature = "prometheus"))]
+use std::time;
+use std::{
+    fmt,
+    io::{self, Read},
+    iter, net, sync, thread,
+};
+
+mod client;
+mod encode;
+#[cfg(feature = "heartbeat")]
+mod heartbeat;
+mod server;
+mod socket;
+mod udp;
+
+/// Errors returned by the sender engine and its workers.
+pub enum Error {
+    /// An underlying I/O operation failed.
+    Io(io::Error),
+    /// Sending an encoded packet to the UDP socket failed.
+    SendToUdp,
+    /// Receiving from an internal worker channel failed.
+    Receive(crossbeam_channel::RecvError),
+    /// A protocol-level (block encoding) error occurred.
+    Protocol(protocol::Error),
+    /// An internal invariant was violated (e.g. no UDP port configured).
+    Internal(String),
+    /// A TLS error occurred.
+    #[cfg(feature = "from-tls")]
+    Tls(tls::Error),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, fmt: &mut fmt::Formatter<'_>) -> Result<(), fmt::Error> {
+        match self {
+            Self::Io(e) => write!(fmt, "I/O error: {e}"),
+            Self::SendToUdp => write!(fmt, "crossbeam send to UDP error"),
+            Self::Receive(e) => write!(fmt, "crossbeam receive error: {e}"),
+            Self::Protocol(e) => write!(fmt, "diode protocol error: {e}"),
+            Self::Internal(e) => write!(fmt, "internal error: {e}"),
+            #[cfg(feature = "from-tls")]
+            Self::Tls(e) => write!(fmt, "TLS error: {e}"),
+        }
+    }
+}
+
+impl From<io::Error> for Error {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+impl From<crossbeam_channel::SendError<Option<Vec<raptorq::EncodingPacket>>>> for Error {
+    fn from(_: crossbeam_channel::SendError<Option<Vec<raptorq::EncodingPacket>>>) -> Self {
+        Self::SendToUdp
+    }
+}
+
+impl From<crossbeam_channel::SendError<Option<protocol::Block>>> for Error {
+    fn from(_: crossbeam_channel::SendError<Option<protocol::Block>>) -> Self {
+        Self::SendToUdp
+    }
+}
+
+impl From<crossbeam_channel::RecvError> for Error {
+    fn from(e: crossbeam_channel::RecvError) -> Self {
+        Self::Receive(e)
+    }
+}
+
+impl From<protocol::Error> for Error {
+    fn from(e: protocol::Error) -> Self {
+        Self::Protocol(e)
+    }
+}
+
+#[cfg(feature = "from-tls")]
+impl From<tls::Error> for Error {
+    fn from(e: tls::Error) -> Self {
+        Self::Tls(e)
+    }
+}
+
+struct Config {
+    mtu: u16,
+    ports: Vec<u16>,
+    max_clients: u32,
+    #[cfg(feature = "heartbeat")]
+    heartbeat: Option<time::Duration>,
+    to: String,
+    to_bind: net::SocketAddr,
+    mode: config::Mode,
+    #[cfg(feature = "from-tls")]
+    tls: config::TlsConfig,
+    #[cfg(feature = "prometheus")]
+    prometheus_listen: Option<net::SocketAddr>,
+}
+
+impl From<&config::SendConfig> for Config {
+    fn from(config: &config::SendConfig) -> Self {
+        #[cfg(not(feature = "heartbeat"))]
+        if config.common.heartbeat().is_some() {
+            log::warn!("heartbeat was not enabled at compilation, ignoring this parameter");
+        }
+
+        let available_modes = [
+            #[cfg(feature = "send-mmsg")]
+            config::Mode::Mmsg,
+            #[cfg(feature = "send-msg")]
+            config::Mode::Msg,
+            #[cfg(feature = "send-native")]
+            config::Mode::Native,
+        ];
+
+        let mode = config
+            .send
+            .mode()
+            .filter(|mode| {
+                if available_modes.contains(mode) {
+                    true
+                } else {
+                    log::warn!("mode {mode} was not enabled at compilation");
+                    false
+                }
+            })
+            .unwrap_or_else(|| available_modes[0]);
+
+        Self {
+            mtu: config.common.mtu(),
+            ports: config.common.ports(),
+            max_clients: config.common.max_clients(),
+            #[cfg(feature = "heartbeat")]
+            heartbeat: config.common.heartbeat(),
+            to: config.send.to().into(),
+            to_bind: config.send.to_bind(),
+            mode,
+            #[cfg(feature = "from-tls")]
+            tls: config.send.tls(),
+            #[cfg(feature = "prometheus")]
+            prometheus_listen: config.send.prometheus_listen(),
+        }
+    }
+}
+
+/// The sender engine driving the encode/send pipeline.
+///
+/// It holds the shared configuration, session state and worker channels, and starts all workers
+/// when [`Sender::start`] is called. An instance is shared by all workers to synchronize them and
+/// to access the communication channels.
+///
+/// The `C` type variable represents the socket from which data is read before being sent over the
+/// diode.
+pub struct Sender<C> {
+    config: Config,
+    session_id: protocol::SessionId,
+    client_ids: sync::Mutex<server::ClientIds>,
+    raptorq: protocol::RaptorQ,
+    block_recycler: crossbeam_deque::Injector<protocol::Block>,
+    to_server:
+        crossbeam_channel::Sender<Option<(protocol::EndpointId, config::EndpointOptions, C)>>,
+    for_server:
+        crossbeam_channel::Receiver<Option<(protocol::EndpointId, config::EndpointOptions, C)>>,
+    to_encode: crossbeam_channel::Sender<Option<protocol::Block>>,
+    for_encode: crossbeam_channel::Receiver<Option<protocol::Block>>,
+}
+
+impl<C> Sender<C> {
+    /// A block to use again, if one is free.
+    fn recycled_block(&self) -> Option<protocol::Block> {
+        // `Retry` means that another thread came first, not that none is left.
+        iter::repeat_with(|| self.block_recycler.steal())
+            .find(|stolen| !stolen.is_retry())?
+            .success()
+    }
+}
+
+impl<C> Sender<C>
+where
+    C: Read + Send,
+{
+    #[cfg(feature = "prometheus")]
+    #[allow(clippy::cast_precision_loss)]
+    fn metrics_loop(&self) {
+        let timer = time::Duration::from_secs(1);
+
+        loop {
+            thread::sleep(timer);
+
+            metrics::gauge!("lidi_send_block_recycler_len").set(self.block_recycler.len() as f64);
+            metrics::gauge!("lidi_send_queue_len").set(self.for_encode.len() as f64);
+        }
+    }
+
+    /// Builds a new sender from the given configuration and `RaptorQ` parameters. Workers are not
+    /// started until [`Sender::start`] is called.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if no UDP port is configured or if a session identifier cannot be
+    /// randomly generated.
+    pub fn new(config: &config::SendConfig, raptorq: protocol::RaptorQ) -> Result<Self, Error> {
+        let config = Config::from(config);
+
+        if config.ports.is_empty() {
+            return Err(Error::Internal(String::from("no ports configured")));
+        }
+
+        let mut rng = rand::rngs::SysRng;
+        let mut session_id = [0u8; size_of::<protocol::SessionId>()];
+        rng.try_fill_bytes(&mut session_id)
+            .map_err(|e| Error::Internal(e.to_string()))?;
+        let session_id = protocol::SessionId::from_le_bytes(session_id);
+
+        let block_recycler = crossbeam_deque::Injector::new();
+
+        let (to_server, for_server) = crossbeam_channel::bounded(1);
+        let (to_encode, for_encode) = crossbeam_channel::bounded(config.ports.len());
+
+        Ok(Self {
+            config,
+            session_id,
+            client_ids: sync::Mutex::default(),
+            raptorq,
+            block_recycler,
+            to_server,
+            for_server,
+            to_encode,
+            for_encode,
+        })
+    }
+
+    /// Returns the TLS configuration used to accept `tls:` client connections.
+    #[cfg(feature = "from-tls")]
+    pub const fn tls(&self) -> &config::TlsConfig {
+        &self.config.tls
+    }
+
+    /// Spawns all worker threads (encode and udp per port, the optional heartbeat and metrics
+    /// workers, and `max_clients` client workers) into `scope`, returning once they are running.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if a scoped thread cannot be spawned.
+    pub fn start<'a>(&'a self, scope: &'a thread::Scope<'a, '_>) -> Result<(), Error> {
+        log::info!(
+            "max {} simultaneous clients/transfers",
+            self.config.max_clients
+        );
+
+        log::info!("send mode is {}", self.config.mode);
+
+        log::info!("session id is {:x}", self.session_id);
+
+        for port in &self.config.ports {
+            let (to_udp, for_udp) = crossbeam_channel::bounded(2);
+
+            thread::Builder::new()
+                .name(format!("encode_{port}"))
+                .spawn_scoped(scope, move || {
+                    if let Err(e) = encode::start(self, &to_udp) {
+                        fatal::exit("encode", &e);
+                    }
+                })?;
+
+            thread::Builder::new()
+                .name(format!("send_{port}"))
+                .spawn_scoped(scope, move || {
+                    if let Err(e) = udp::start(self, *port, &for_udp) {
+                        fatal::exit("udp", &e);
+                    }
+                })?;
+        }
+
+        #[cfg(feature = "heartbeat")]
+        if let Some(hb_interval) = self.config.heartbeat {
+            log::info!(
+                "heartbeat block will be sent every {} seconds",
+                hb_interval.as_secs()
+            );
+            thread::Builder::new()
+                .name(String::from("heartbeat"))
+                .spawn_scoped(scope, move || {
+                    if let Err(e) = heartbeat::start(self) {
+                        fatal::exit("heartbeat", &e);
+                    }
+                })?;
+        } else {
+            log::info!("heartbeat is disabled");
+        }
+
+        #[cfg(feature = "prometheus")]
+        if let Some(prometheus) = self.config.prometheus_listen {
+            log::info!("Prometheus is set to {prometheus}");
+
+            thread::Builder::new()
+                .name(String::from("metrics"))
+                .spawn_scoped(scope, move || {
+                    self.metrics_loop();
+                })?;
+        } else {
+            log::info!("Prometheus is disabled");
+        }
+
+        for i in 0..self.config.max_clients {
+            thread::Builder::new()
+                .name(format!("client_{i}"))
+                .spawn_scoped(scope, move || {
+                    if let Err(e) = server::start(self) {
+                        fatal::exit(&format!("client_{i}"), &e);
+                    }
+                })?;
+        }
+
+        log::info!(
+            "RaptorQ block {} bytes in {} packets + {} repair packets ",
+            self.raptorq.block_size(),
+            self.raptorq.min_nb_packets(),
+            self.raptorq.nb_packets() - self.raptorq.min_nb_packets(),
+        );
+
+        log::debug!("{}", self.raptorq);
+
+        Ok(())
+    }
+
+    /// Enqueues a newly accepted client connection (bound to `endpoint_id` with the given
+    /// options) to be served by one of the client workers.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if the client cannot be enqueued (the internal channel is disconnected).
+    pub fn new_client(
+        &self,
+        endpoint_id: protocol::EndpointId,
+        endpoint_options: config::EndpointOptions,
+        client: C,
+    ) -> Result<(), Error> {
+        if let Err(e) = self
+            .to_server
+            .send(Some((endpoint_id, endpoint_options, client)))
+        {
+            return Err(Error::Internal(format!("failed to enqueue client: {e}")));
+        }
+        Ok(())
+    }
+
+    /// Signals the client workers to stop once the currently queued work has been drained.
+    ///
+    /// # Errors
+    ///
+    /// Will return `Err` if the stop signal cannot be enqueued (the internal channel is
+    /// disconnected).
+    pub fn stop(&self) -> Result<(), Error> {
+        if let Err(e) = self.to_server.send(None) {
+            return Err(Error::Internal(format!("failed to stop: {e}")));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Else each time two threads meet there, one makes a new block, which the pool then keeps
+    /// too: memory grows for as long as lidi-send runs.
+    #[test]
+    fn a_free_block_is_found_however_many_threads_take_one() {
+        const THREADS: u16 = 4;
+        let raptorq = protocol::RaptorQ::new(1500, 20_000, 0).unwrap_or_else(|e| panic!("{e}"));
+        let sender = Sender::<io::Empty>::new(&config::SendConfig::default(), raptorq)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let block = |id| {
+            protocol::Block::new(
+                None,
+                protocol::BlockType::Data,
+                &sender.raptorq,
+                id,
+                0,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{e}"))
+        };
+        (0..THREADS).for_each(|id| sender.block_recycler.push(block(id)));
+
+        let missed = thread::scope(|scope| {
+            let threads = (0..THREADS).map(|_| {
+                scope.spawn(|| {
+                    let mut missed = 0;
+                    for _ in 0..100_000 {
+                        match sender.recycled_block() {
+                            Some(block) => sender.block_recycler.push(block),
+                            None => missed += 1,
+                        }
+                    }
+                    missed
+                })
+            });
+            let threads = threads.collect::<Vec<_>>();
+            threads.into_iter().map(|t| t.join().unwrap()).sum::<u32>()
+        });
+
+        assert_eq!(missed, 0);
+        assert_eq!(sender.block_recycler.len(), usize::from(THREADS));
+    }
+}

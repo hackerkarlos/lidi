@@ -1,18 +1,20 @@
----
-# Sample Zabbix template for a lidi diode side. Targets Zabbix 6.0+ (YAML
-# import format). Attach to both the sender and receiver hosts; the `role`
-# label inside each metric tells dashboards which side the data came from,
-# so one template covers both.
+# Zabbix template for lidi 3.1 (import format of Zabbix 6.0; also imports into 7.0).
 #
-# Macros to override per host (or globally):
-#   {$LIDI_HTTP_HOST}  default 127.0.0.1  — bind address of --http-addr
-#   {$LIDI_HTTP_PORT}  default 8080       — port of --http-addr
+# Link "lidi diode" to the sender host and to the receiver host. The items and triggers
+# of one side only are discovered from the role label of lidi_info.
 #
-# Import: Zabbix UI → Data collection → Templates → Import → this file.
+# Macros to override per host:
+#   {$LIDI_HTTP_HOST}  default 127.0.0.1  address of prometheus_listen
+#   {$LIDI_HTTP_PORT}  default 9001       port of prometheus_listen: set 9002 on the receiver
+#
+# The items are read by the Zabbix server, or by the proxy that monitors the host: with
+# prometheus_listen on 127.0.0.1, that must run on the lidi host.
+#
+# Import: Zabbix UI -> Data collection -> Templates -> Import -> this file.
 
 zabbix_export:
   version: '6.0'
-  date: '2026-04-18T00:00:00Z'
+  date: '2026-12-30T00:00:00Z'
   groups:
     - uuid: b771cbb353e64e96bc088593119ee824
       name: Templates/Applications
@@ -21,24 +23,24 @@ zabbix_export:
       template: 'lidi diode'
       name: 'lidi diode'
       description: |
-        Scrapes the embedded /metrics endpoint of a lidi sender or receiver.
-        See https://github.com/ANSSI-FR/lidi.
+        Reads the /metrics endpoint of lidi-send or lidi-receive (lidi 3.1).
       groups:
         - name: Templates/Applications
       macros:
         - macro: '{$LIDI_HTTP_HOST}'
           value: '127.0.0.1'
+          description: 'address of prometheus_listen'
         - macro: '{$LIDI_HTTP_PORT}'
-          value: '8080'
+          value: '9001'
+          description: 'port of prometheus_listen: 9001 on the sender, 9002 on the receiver'
         - macro: '{$LIDI_HEARTBEAT_AGE_WARN}'
           value: '30'
-          description: 'Seconds since last heartbeat before alerting'
+          description: 'seconds since the last heartbeat before alerting (receiver)'
       items:
-        # --- Master scrape -----------------------------------------------
         - uuid: b4c9a58585b142c681742bc4d5c8b9b7
           name: 'lidi: /metrics raw scrape'
           type: HTTP_AGENT
-          key: 'lidi.metrics.raw'
+          key: lidi.metrics.raw
           delay: 30s
           history: '0'
           trends: '0'
@@ -46,17 +48,15 @@ zabbix_export:
           url: 'http://{$LIDI_HTTP_HOST}:{$LIDI_HTTP_PORT}/metrics'
           status_codes: '200'
           timeout: 5s
-          description: 'Raw Prometheus exposition payload — feeds dependent items.'
-
-        # --- Dependent items: counters (per-second rate) -----------------
+          description: 'Raw Prometheus exposition payload, which feeds the dependent items.'
         - uuid: 373758a78fe541ee89d1b54a2a66c4e9
           name: 'lidi: bytes/sec'
           type: DEPENDENT
           key: 'lidi.bytes.rate'
           value_type: FLOAT
-          units: Bps
+          units: 'Bps'
           master_item:
-            key: 'lidi.metrics.raw'
+            key: lidi.metrics.raw
           preprocessing:
             - type: PROMETHEUS_PATTERN
               parameters:
@@ -64,7 +64,8 @@ zabbix_export:
                 - value
                 - ''
             - type: CHANGE_PER_SECOND
-
+              parameters:
+                - ''
         - uuid: 73ed0af9ac58432a9eed986270f7134b
           name: 'lidi: packets/sec'
           type: DEPENDENT
@@ -72,7 +73,7 @@ zabbix_export:
           value_type: FLOAT
           units: '!pps'
           master_item:
-            key: 'lidi.metrics.raw'
+            key: lidi.metrics.raw
           preprocessing:
             - type: PROMETHEUS_PATTERN
               parameters:
@@ -80,71 +81,62 @@ zabbix_export:
                 - value
                 - ''
             - type: CHANGE_PER_SECOND
-
-        # --- Dependent items: gauges --------------------------------------
+              parameters:
+                - ''
         - uuid: 4f452e0c14604e20b0786cb611b981ba
           name: 'lidi: active transfers'
           type: DEPENDENT
           key: 'lidi.transfers.active'
           value_type: UNSIGNED
           master_item:
-            key: 'lidi.metrics.raw'
+            key: lidi.metrics.raw
           preprocessing:
             - type: PROMETHEUS_PATTERN
               parameters:
                 - 'lidi_active_transfers'
                 - value
                 - ''
-
         - uuid: a315c65483ae481b9594d626e4c60c59
           name: 'lidi: uptime'
           type: DEPENDENT
           key: 'lidi.uptime'
           value_type: UNSIGNED
-          units: s
+          units: 's'
           master_item:
-            key: 'lidi.metrics.raw'
+            key: lidi.metrics.raw
           preprocessing:
             - type: PROMETHEUS_PATTERN
               parameters:
                 - 'lidi_uptime_seconds'
                 - value
                 - ''
-
-        - uuid: 69c91dad36e1408ca28829ccf2a818a3
-          name: 'lidi: heartbeat age'
+        - uuid: 0c1b6a40f3c04a7a9a4f3b1f2d6e8c51
+          name: 'lidi: start time'
           type: DEPENDENT
-          key: 'lidi.heartbeat.age'
+          key: 'lidi.start_time'
           value_type: FLOAT
-          units: s
+          units: 'unixtime'
           master_item:
-            key: 'lidi.metrics.raw'
-          description: |
-            Wall-clock seconds since the last heartbeat block was processed.
-            Stays at the current Unix time until a heartbeat arrives.
+            key: lidi.metrics.raw
+          description: 'When the process started. Another value means that it was restarted.'
           preprocessing:
             - type: PROMETHEUS_PATTERN
               parameters:
-                - 'lidi_last_heartbeat_unix_seconds'
+                - 'lidi_start_time_seconds'
                 - value
                 - ''
-            - type: JAVASCRIPT
-              parameters:
-                - 'return Math.max(0, (Date.now() / 1000) - Number(value));'
-
       discovery_rules:
-        # --- LLD: one item per transfer outcome (started/finished/aborted)
         - uuid: 3fbda8b3dc3746cab296f032a7be4b3f
           name: 'lidi: transfer outcomes'
           type: DEPENDENT
-          key: 'lidi.transfers.discovery'
+          key: lidi.transfers.discovery
           delay: '0'
           master_item:
-            key: 'lidi.metrics.raw'
+            key: lidi.metrics.raw
           preprocessing:
             - type: PROMETHEUS_TO_JSON
               parameters:
-                - 'lidi_transfers_total'
+                - lidi_transfers_total
             - type: JAVASCRIPT
               parameters:
                 - |
@@ -160,7 +152,7 @@ zabbix_export:
               value_type: FLOAT
               units: '!tps'
               master_item:
-                key: 'lidi.metrics.raw'
+                key: lidi.metrics.raw
               preprocessing:
                 - type: PROMETHEUS_PATTERN
                   parameters:
@@ -168,22 +160,198 @@ zabbix_export:
                     - value
                     - ''
                 - type: CHANGE_PER_SECOND
-
-      triggers:
-        - uuid: 92966902a12b40e8a9657370dfa0ceec
-          name: 'lidi: no heartbeat for {$LIDI_HEARTBEAT_AGE_WARN}s on {HOST.NAME}'
-          expression: 'last(/lidi diode/lidi.heartbeat.age) > {$LIDI_HEARTBEAT_AGE_WARN}'
-          priority: HIGH
-          description: |
-            On the receiver side, indicates the sender has stopped emitting
-            heartbeat blocks. lidi already warns in logs at 10s; this
-            threshold (default 30s) is meant for paging.
-
-        - uuid: 18530cadb4224aafb3a3f52456819ed0
-          name: 'lidi: scrape failing on {HOST.NAME}'
-          expression: 'nodata(/lidi diode/lidi.metrics.raw,2m)=1'
-          priority: AVERAGE
-          description: |
-            The /metrics endpoint has not returned a payload in 2 minutes —
-            either lidi is down, --http-addr is not enabled, or the
-            address/port is wrong.
+                  parameters:
+                    - ''
+        - uuid: 8825933e8cab434a96af707df84a76cb
+          name: 'lidi: receiver items'
+          type: DEPENDENT
+          key: lidi.receive.discovery
+          delay: '0'
+          description: 'Creates the items of this side only, on a host whose lidi_info has role="receive".'
+          master_item:
+            key: lidi.metrics.raw
+          preprocessing:
+            - type: PROMETHEUS_TO_JSON
+              parameters:
+                - lidi_info
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                  var rows = JSON.parse(value).filter(function (r) { return r.labels.role === 'receive'; });
+                  return JSON.stringify(rows.map(function (r) { return { '{#ROLE}': r.labels.role }; }));
+          item_prototypes:
+            - uuid: 5881abf06b8144c5a24e01960e6afbd0
+              name: 'lidi: heartbeat age'
+              type: DEPENDENT
+              key: 'lidi.heartbeat.age[{#ROLE}]'
+              value_type: FLOAT
+              units: 's'
+              master_item:
+                key: lidi.metrics.raw
+              description: 'Seconds since lidi-receive got the last heartbeat, -1 before the first one. The clocks of the Zabbix server or proxy and of the lidi host must agree.'
+              preprocessing:
+                - type: PROMETHEUS_PATTERN
+                  parameters:
+                    - 'lidi_last_heartbeat_unix_seconds'
+                    - value
+                    - ''
+                - type: JAVASCRIPT
+                  parameters:
+                    - 'var seen = Number(value); return seen > 0 ? Math.max(0, Date.now() / 1000 - seen) : -1;'
+            - uuid: 1ba1e5a7d95c485cbd3fb769dbfd2d2a
+              name: 'lidi: blocks lost'
+              type: DEPENDENT
+              key: 'lidi.blocks.lost[{#ROLE}]'
+              value_type: UNSIGNED
+              master_item:
+                key: lidi.metrics.raw
+              preprocessing:
+                - type: PROMETHEUS_PATTERN
+                  parameters:
+                    - 'lidi_receive_blocks_lost'
+                    - value
+                    - ''
+            - uuid: 670e210501fb4933858c87817423f9f0
+              name: 'lidi: blocks not decoded'
+              type: DEPENDENT
+              key: 'lidi.blocks.decode_failed[{#ROLE}]'
+              value_type: UNSIGNED
+              master_item:
+                key: lidi.metrics.raw
+              preprocessing:
+                - type: PROMETHEUS_PATTERN
+                  parameters:
+                    - 'lidi_receive_blocks_decode_failed'
+                    - value
+                    - ''
+            - uuid: 7b69f1c6574d47edb5ff2600a4f1c19e
+              name: 'lidi: transfers aborted by lidi-receive'
+              type: DEPENDENT
+              key: 'lidi.receive.aborted[{#ROLE}]'
+              value_type: UNSIGNED
+              master_item:
+                key: lidi.metrics.raw
+              preprocessing:
+                - type: PROMETHEUS_PATTERN
+                  parameters:
+                    - 'lidi_transfers_total{result="aborted"}'
+                    - value
+                    - ''
+            - uuid: f14dd44c4bdb4884a9304bf7cff4e332
+              name: 'lidi: malformed datagrams'
+              type: DEPENDENT
+              key: 'lidi.packets.malformed[{#ROLE}]'
+              value_type: UNSIGNED
+              master_item:
+                key: lidi.metrics.raw
+              preprocessing:
+                - type: PROMETHEUS_PATTERN
+                  parameters:
+                    - 'lidi_receive_packets_malformed'
+                    - value
+                    - ''
+            - uuid: a94ab64a3b1c4a649d51e18ffe174b84
+              name: 'lidi: client queue full'
+              type: DEPENDENT
+              key: 'lidi.client.queue_full[{#ROLE}]'
+              value_type: UNSIGNED
+              master_item:
+                key: lidi.metrics.raw
+              preprocessing:
+                - type: PROMETHEUS_PATTERN
+                  parameters:
+                    - 'lidi_receive_client_queue_full'
+                    - value
+                    - ''
+          trigger_prototypes:
+            - uuid: a0cac8bb09b14cfda63a65996bb0ac2b
+              expression: 'last(/lidi diode/lidi.heartbeat.age[{#ROLE}])>{$LIDI_HEARTBEAT_AGE_WARN} or (last(/lidi diode/lidi.heartbeat.age[{#ROLE}])<0 and last(/lidi diode/lidi.uptime)>60)'
+              name: 'lidi: no heartbeat on {HOST.NAME}'
+              priority: HIGH
+              description: 'The last heartbeat is older than the threshold, or none arrived 60 s after the start. Disable this trigger if heartbeats are switched off (heartbeat = 0).'
+            - uuid: a0f1d8ca72504bc7822150744f91d762
+              expression: 'changecount(/lidi diode/lidi.blocks.lost[{#ROLE}],5m,"inc")>0 or (last(/lidi diode/lidi.uptime)<300 and last(/lidi diode/lidi.blocks.lost[{#ROLE}])>0) or changecount(/lidi diode/lidi.blocks.decode_failed[{#ROLE}],5m,"inc")>0 or (last(/lidi diode/lidi.uptime)<300 and last(/lidi diode/lidi.blocks.decode_failed[{#ROLE}])>0)'
+              name: 'lidi: blocks lost on {HOST.NAME}'
+              priority: HIGH
+              description: 'Blocks were lost or could not be decoded in the last 5 minutes. The transfers under way were aborted.'
+            - uuid: 6ae3f5c018f4487c9847e444bf23d433
+              expression: 'changecount(/lidi diode/lidi.receive.aborted[{#ROLE}],15m,"inc")>0 or (last(/lidi diode/lidi.uptime)<900 and last(/lidi diode/lidi.receive.aborted[{#ROLE}])>0)'
+              name: 'lidi: data lost, transfer aborted on {HOST.NAME}'
+              priority: HIGH
+              description: 'The consumer did not get the whole of a transfer, and lidi does not repeat it. Also the only sign of a block lost just before the link went idle.'
+            - uuid: eec245e2c0ac4f82bdb10a86a9d2802a
+              expression: 'changecount(/lidi diode/lidi.packets.malformed[{#ROLE}],5m,"inc")>0 or (last(/lidi diode/lidi.uptime)<300 and last(/lidi diode/lidi.packets.malformed[{#ROLE}])>0)'
+              name: 'lidi: malformed datagrams on {HOST.NAME}'
+              priority: WARNING
+              description: 'Another MTU or lidi version on the sender, or foreign traffic on the port.'
+            - uuid: 07e118b67c5f442abe50aeaa194dc1ab
+              expression: 'changecount(/lidi diode/lidi.client.queue_full[{#ROLE}],5m,"inc")>0 or (last(/lidi diode/lidi.uptime)<300 and last(/lidi diode/lidi.client.queue_full[{#ROLE}])>0)'
+              name: 'lidi: client queue full on {HOST.NAME}'
+              priority: WARNING
+              description: 'The consumer is slow, down or closed the connection, or the endpoint is not configured.'
+        - uuid: 576f374c71564bc4b1cdfff0ef289fe9
+          name: 'lidi: sender items'
+          type: DEPENDENT
+          key: lidi.send.discovery
+          delay: '0'
+          description: 'Creates the items of this side only, on a host whose lidi_info has role="send".'
+          master_item:
+            key: lidi.metrics.raw
+          preprocessing:
+            - type: PROMETHEUS_TO_JSON
+              parameters:
+                - lidi_info
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                  var rows = JSON.parse(value).filter(function (r) { return r.labels.role === 'send'; });
+                  return JSON.stringify(rows.map(function (r) { return { '{#ROLE}': r.labels.role }; }));
+          item_prototypes:
+            - uuid: 94163aa15f58454fa811b6a66a70109c
+              name: 'lidi: UDP send errors'
+              type: DEPENDENT
+              key: 'lidi.udp.errors[{#ROLE}]'
+              value_type: UNSIGNED
+              master_item:
+                key: lidi.metrics.raw
+              preprocessing:
+                - type: PROMETHEUS_PATTERN
+                  parameters:
+                    - 'lidi_error_udp_packets'
+                    - value
+                    - ''
+            - uuid: 3c450214f0c74b0581e770973ca52357
+              name: 'lidi: transfers aborted by lidi-send'
+              type: DEPENDENT
+              key: 'lidi.send.aborted[{#ROLE}]'
+              value_type: UNSIGNED
+              master_item:
+                key: lidi.metrics.raw
+              preprocessing:
+                - type: PROMETHEUS_PATTERN
+                  parameters:
+                    - 'lidi_transfers_total{result="aborted"}'
+                    - value
+                    - ''
+          trigger_prototypes:
+            - uuid: ffce5e1a64e640e5a2d52b223a146c07
+              expression: 'changecount(/lidi diode/lidi.udp.errors[{#ROLE}],5m,"inc")>0 or (last(/lidi diode/lidi.uptime)<300 and last(/lidi diode/lidi.udp.errors[{#ROLE}])>0)'
+              name: 'lidi: send errors on {HOST.NAME}'
+              priority: WARNING
+              description: 'lidi-send failed to send UDP packets in the last 5 minutes.'
+            - uuid: e93c2c4c95ba4cd6bf0a65b992c3e878
+              expression: 'changecount(/lidi diode/lidi.send.aborted[{#ROLE}],15m,"inc")>0 or (last(/lidi diode/lidi.uptime)<900 and last(/lidi diode/lidi.send.aborted[{#ROLE}])>0)'
+              name: 'lidi: transfer aborted by lidi-send on {HOST.NAME}'
+              priority: WARNING
+              description: 'A source broke a transfer off, or lidi-send failed. Not a loss on the diode link.'
+  triggers:
+    - uuid: 09bc59ab5d634cf0b3998096159660ce
+      expression: 'nodata(/lidi diode/lidi.uptime,2m)=1'
+      name: 'lidi: scrape failing on {HOST.NAME}'
+      priority: AVERAGE
+      description: 'No metrics for 2 minutes: lidi is down, prometheus_listen is not set, or the macros point at the wrong address.'
+    - uuid: fb800d6a3aec4c1394027d27ac130549
+      expression: 'changecount(/lidi diode/lidi.start_time,15m)>0'
+      name: 'lidi: restarted on {HOST.NAME}'
+      priority: WARNING
+      description: 'The start time of lidi changed in the last 15 minutes: it restarted, as planned or after a failure. A transfer under way is lost, and the side that restarted does not count it: check the journal and send it again.'

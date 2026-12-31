@@ -1,15 +1,24 @@
 ---
-# diode-send specifics. At minimum, override lidi_send_from_tcp and
+# lidi-send specifics. At minimum, override lidi_send_from_tcp and
 # lidi_send_to in your inventory.
 
 lidi_send_from_tcp: ""           # required if lidi_send_from_unix is empty
 lidi_send_from_unix: ""          # required if lidi_send_from_tcp is empty
 lidi_send_to: ""                 # required: <ip>:<port> of the receiver
 lidi_send_to_bind: ""            # optional: source <ip>:<port> for the UDP egress
+lidi_send_hash: false
+lidi_send_flush: false
 
-# Performance knobs — leave empty to let lidi pick its defaults.
-lidi_send_encode_threads: ""     # --encode-threads
-lidi_send_cpu_affinity: false    # --cpu-affinity
-lidi_send_heartbeat: ""          # --heartbeat (seconds; 0 disables)
-lidi_send_hash: false            # --hash
-lidi_send_flush: false           # --flush
+# --- One-way link: static neighbour (ARP/NDP) entry --------------------------
+# On a real diode there is no return path, so this host can never learn the
+# receiver's MAC by ARP. Pin it in the kernel neighbour table instead. The
+# receiver's IP is taken from lidi_send_to. See ansible/README.md,
+# "One-way link: static ARP".
+
+# MAC of the receiver's (HIGH) fiber NIC, e.g. "aa:bb:cc:dd:ee:ff". Read it
+# once at the HIGH console with `ip link show <if>`. Quote it in YAML.
+lidi_receive_mac: ""
+# Name of THIS host's (LOW) fiber interface, e.g. "ens1f0".
+lidi_send_interface: ""
+# On by default. Set false only for a two-way test link where normal ARP works.
+lidi_send_static_arp: true
