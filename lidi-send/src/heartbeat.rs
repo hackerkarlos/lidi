@@ -14,7 +14,7 @@ pub fn start<C>(sender: &crate::Sender<C>) -> Result<(), crate::Error> {
         log::debug!("send heartbeat");
 
         sender.to_encode.send(Some(protocol::Block::new(
-            sender.block_recycler.steal().success(),
+            sender.recycled_block(),
             protocol::BlockType::Heartbeat,
             &sender.raptorq,
             0,

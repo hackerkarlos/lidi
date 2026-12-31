@@ -1,6 +1,8 @@
 //! Worker for grouping packets according to their block numbers to handle potential UDP packets
 //! reordering
 
+#[cfg(feature = "receive-mmsg")]
+use crate::udp;
 use crate::{ClientLifecycle, dispatch, throttle::Throttle, trust};
 use lidi_protocol as protocol;
 use std::{array, mem};
@@ -336,7 +338,7 @@ where
         }
 
         #[cfg(feature = "receive-mmsg")]
-        receiver.packet_vec_recycler.push(packets);
+        udp::recycle(receiver, packets);
 
         if fast_track {
             log::warn!("probable network interrupt, fast track first block");
@@ -367,7 +369,7 @@ where
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
     use lidi_command_utils::config;
     use std::{collections::HashSet, thread, time};
@@ -379,7 +381,7 @@ mod tests {
     const HEADER: u32 = 11;
     const RESET_TIMEOUT: time::Duration = time::Duration::from_millis(50);
 
-    struct NoClients;
+    pub struct NoClients;
 
     impl ClientLifecycle for NoClients {
         fn start(

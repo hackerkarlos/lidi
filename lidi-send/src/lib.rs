@@ -32,7 +32,7 @@ use std::time;
 use std::{
     fmt,
     io::{self, Read},
-    net, sync, thread,
+    iter, net, sync, thread,
 };
 
 mod client;
@@ -192,6 +192,16 @@ pub struct Sender<C> {
         crossbeam_channel::Receiver<Option<(protocol::EndpointId, config::EndpointOptions, C)>>,
     to_encode: crossbeam_channel::Sender<Option<protocol::Block>>,
     for_encode: crossbeam_channel::Receiver<Option<protocol::Block>>,
+}
+
+impl<C> Sender<C> {
+    /// A block to use again, if one is free.
+    fn recycled_block(&self) -> Option<protocol::Block> {
+        // `Retry` means that another thread came first, not that none is left.
+        iter::repeat_with(|| self.block_recycler.steal())
+            .find(|stolen| !stolen.is_retry())?
+            .success()
+    }
 }
 
 impl<C> Sender<C>
@@ -375,5 +385,52 @@ where
             return Err(Error::Internal(format!("failed to stop: {e}")));
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Else each time two threads meet there, one makes a new block, which the pool then keeps
+    /// too: memory grows for as long as lidi-send runs.
+    #[test]
+    fn a_free_block_is_found_however_many_threads_take_one() {
+        const THREADS: u16 = 4;
+        let raptorq = protocol::RaptorQ::new(1500, 20_000, 0).unwrap_or_else(|e| panic!("{e}"));
+        let sender = Sender::<io::Empty>::new(&config::SendConfig::default(), raptorq)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let block = |id| {
+            protocol::Block::new(
+                None,
+                protocol::BlockType::Data,
+                &sender.raptorq,
+                id,
+                0,
+                None,
+            )
+            .unwrap_or_else(|e| panic!("{e}"))
+        };
+        (0..THREADS).for_each(|id| sender.block_recycler.push(block(id)));
+
+        let missed = thread::scope(|scope| {
+            let threads = (0..THREADS).map(|_| {
+                scope.spawn(|| {
+                    let mut missed = 0;
+                    for _ in 0..100_000 {
+                        match sender.recycled_block() {
+                            Some(block) => sender.block_recycler.push(block),
+                            None => missed += 1,
+                        }
+                    }
+                    missed
+                })
+            });
+            let threads = threads.collect::<Vec<_>>();
+            threads.into_iter().map(|t| t.join().unwrap()).sum::<u32>()
+        });
+
+        assert_eq!(missed, 0);
+        assert_eq!(sender.block_recycler.len(), usize::from(THREADS));
     }
 }

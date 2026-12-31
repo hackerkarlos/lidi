@@ -103,7 +103,7 @@ where
             log::error!("client {client_id:x}: error: {e}");
 
             if let Err(e) = sender.to_encode.send(Some(protocol::Block::new(
-                sender.block_recycler.steal().success(),
+                sender.recycled_block(),
                 protocol::BlockType::Abort,
                 &sender.raptorq,
                 client_id,

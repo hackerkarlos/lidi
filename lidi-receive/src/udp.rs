@@ -4,6 +4,8 @@ use crate::{ClientLifecycle, reblock, socket, throttle::Throttle};
 #[cfg(feature = "prometheus")]
 use lidi_command_utils::fork_metrics;
 use lidi_protocol as protocol;
+#[cfg(feature = "receive-mmsg")]
+use std::iter;
 use std::{
     io,
     net::{self, ToSocketAddrs},
@@ -28,6 +30,11 @@ fn record_malformed(
     }
 }
 
+// How many drained batches are kept. Only a few are in use while reblock keeps up; those of a
+// burst in which it did not are freed.
+#[cfg(feature = "receive-mmsg")]
+const MAX_RECYCLED: usize = 64;
+
 // Pops a drained batch sent back by reblock, falling back to a fresh, empty `Vec` if none is
 // available yet (e.g. at start-up), mirroring lidi-send's block_recycler.
 #[cfg(feature = "receive-mmsg")]
@@ -35,11 +42,24 @@ fn take_recycled<Lifecycle>(receiver: &crate::Receiver<Lifecycle>) -> Vec<raptor
 where
     Lifecycle: ClientLifecycle,
 {
-    receiver
-        .packet_vec_recycler
-        .steal()
-        .success()
+    // `Retry` means that another thread came first, not that none is left.
+    iter::repeat_with(|| receiver.packet_vec_recycler.steal())
+        .find(|stolen| !stolen.is_retry())
+        .and_then(crossbeam_deque::Steal::success)
         .unwrap_or_default()
+}
+
+// Gives a drained batch back for the next one.
+#[cfg(feature = "receive-mmsg")]
+pub fn recycle<Lifecycle>(
+    receiver: &crate::Receiver<Lifecycle>,
+    packets: Vec<raptorq::EncodingPacket>,
+) where
+    Lifecycle: ClientLifecycle,
+{
+    if receiver.packet_vec_recycler.len() < MAX_RECYCLED {
+        receiver.packet_vec_recycler.push(packets);
+    }
 }
 
 // Updates `*session_id` and notifies reblock whenever a datagram's session id doesn't match the
@@ -210,7 +230,7 @@ where
 
                 // Reblock expects at least one packet in a batch.
                 let Some(batch_session_id) = batch_session_id else {
-                    receiver.packet_vec_recycler.push(packets);
+                    recycle(receiver, packets);
                     continue;
                 };
 
@@ -229,6 +249,12 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "receive-mmsg")]
+    use crate::reblock::tests::NoClients;
+    #[cfg(feature = "receive-mmsg")]
+    use lidi_command_utils::config;
+    #[cfg(feature = "receive-mmsg")]
+    use std::thread;
 
     // The sessions reblock is told about when datagrams of `sessions` arrive one by one.
     fn new_sessions(sessions: &[protocol::SessionId]) -> Vec<protocol::SessionId> {
@@ -257,5 +283,53 @@ mod tests {
     #[test]
     fn every_change_of_session_is_announced() {
         assert_eq!(new_sessions(&[7, 7, 0, 0, 7]), [7, 0, 7]);
+    }
+
+    #[cfg(feature = "receive-mmsg")]
+    fn receiver() -> crate::Receiver<NoClients> {
+        let raptorq = protocol::RaptorQ::new(1500, 20_000, 0).unwrap_or_else(|e| panic!("{e}"));
+        crate::Receiver::new(&config::ReceiveConfig::default(), raptorq, NoClients)
+            .unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Else the memory of the largest burst is never given back.
+    #[cfg(feature = "receive-mmsg")]
+    #[test]
+    fn few_vecs_are_kept_after_a_burst() {
+        let receiver = receiver();
+        for _ in 0..10 * MAX_RECYCLED {
+            recycle(&receiver, Vec::with_capacity(1));
+        }
+        assert_eq!(receiver.packet_vec_recycler.len(), MAX_RECYCLED);
+        assert_eq!(take_recycled(&receiver).capacity(), 1);
+    }
+
+    /// See the same test of lidi-send. Several ports share the pool.
+    #[cfg(feature = "receive-mmsg")]
+    #[test]
+    fn a_free_vec_is_found_however_many_threads_take_one() {
+        const THREADS: usize = 4;
+        let receiver = receiver();
+        for _ in 0..THREADS {
+            receiver.packet_vec_recycler.push(Vec::with_capacity(1));
+        }
+
+        let missed = thread::scope(|scope| {
+            let threads = (0..THREADS).map(|_| {
+                scope.spawn(|| {
+                    let mut missed = 0;
+                    for _ in 0..100_000 {
+                        let packets = take_recycled(&receiver);
+                        missed += u32::from(packets.capacity() == 0);
+                        receiver.packet_vec_recycler.push(packets);
+                    }
+                    missed
+                })
+            });
+            let threads = threads.collect::<Vec<_>>();
+            threads.into_iter().map(|t| t.join().unwrap()).sum::<u32>()
+        });
+
+        assert_eq!(missed, 0);
     }
 }

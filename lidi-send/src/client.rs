@@ -21,7 +21,7 @@ where
     let mut sequence_number = 0;
 
     sender.to_encode.send(Some(protocol::Block::new(
-        sender.block_recycler.steal().success(),
+        sender.recycled_block(),
         protocol::BlockType::Start,
         &sender.raptorq,
         client_id,
@@ -72,7 +72,7 @@ where
         }
 
         sender.to_encode.send(Some(protocol::Block::new(
-            sender.block_recycler.steal().success(),
+            sender.recycled_block(),
             block_type,
             &sender.raptorq,
             client_id,
